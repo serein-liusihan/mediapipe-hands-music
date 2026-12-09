@@ -38,6 +38,24 @@ def utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
 
 
+def frame_metadata(frame: Any) -> dict[str, Any] | None:
+    """JSON-safe description of a video frame, without the raw pixel data.
+
+    A raw frame is usually an OpenCV/NumPy BGR array, which is not JSON
+    serializable. Serialization therefore keeps only metadata; the real frame
+    stays on the object's ``frame`` attribute for the UI to render.
+    """
+    if frame is None:
+        return None
+    shape = getattr(frame, "shape", None)
+    dtype = getattr(frame, "dtype", None)
+    return {
+        "type": type(frame).__name__,
+        "shape": list(shape) if shape is not None else None,
+        "dtype": str(dtype) if dtype is not None else None,
+    }
+
+
 @dataclass(slots=True)
 class GestureEvent:
     """One observation produced by the gesture-recognition module."""
@@ -46,6 +64,7 @@ class GestureEvent:
     confidence: float = 0.0
     timestamp: str = field(default_factory=utc_now_iso)
     handedness: str | None = None
+    frame: Any = None
 
     def __post_init__(self) -> None:
         self.gesture = GestureType(self.gesture)
@@ -57,7 +76,13 @@ class GestureEvent:
         return self.gesture is not GestureType.NONE and self.confidence > 0.0
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self) | {"gesture": self.gesture.value}
+        return {
+            "gesture": self.gesture.value,
+            "confidence": self.confidence,
+            "timestamp": self.timestamp,
+            "handedness": self.handedness,
+            "frame": frame_metadata(self.frame),
+        }
 
 
 @dataclass(slots=True)
@@ -103,12 +128,13 @@ class PlayerStatus:
 
 @dataclass(slots=True)
 class UISnapshot:
-    """Minimal UI state that member three should render."""
+    """UI state that member three renders, including the optional camera frame."""
 
     gesture: GestureType = GestureType.NONE
     confidence: float = 0.0
     player: PlayerStatus = field(default_factory=PlayerStatus)
     message: str = ""
+    frame: Any = None
 
     def __post_init__(self) -> None:
         self.gesture = GestureType(self.gesture)
@@ -119,6 +145,7 @@ class UISnapshot:
             "confidence": self.confidence,
             "player": self.player.to_dict(),
             "message": self.message,
+            "frame": frame_metadata(self.frame),
         }
 
 
