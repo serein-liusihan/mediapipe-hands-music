@@ -126,6 +126,7 @@ class GestureMusicService:
             confidence=event.confidence,
             player=status,
             message=message,
+            frame=event.frame,
         ))
 
     def _log(self, record: TestRecord) -> None:
