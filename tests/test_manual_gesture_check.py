@@ -1,0 +1,101 @@
+"""Validate scoring with synthetic events; these are not human trial results."""
+
+import json
+import unittest
+
+from manual_gesture_check import collect_trial, summarize, wait_for_clear
+
+from mediapipe_hands_music.models import GestureEvent, GestureType
+
+
+class Clock:
+    def __init__(self):
+        self.now = 0.0
+
+    def __call__(self):
+        return self.now
+
+
+class Recognizer:
+    def __init__(self, clock, events):
+        self.clock, self.events = clock, iter(events)
+
+    def read_event(self):
+        self.clock.now += 0.1
+        value = next(self.events, GestureEvent())
+        if isinstance(value, BaseException):
+            raise value
+        return value
+
+
+def event(gesture, confidence=0.9):
+    return GestureEvent(gesture, confidence)
+
+
+class ManualScoringTests(unittest.TestCase):
+    def run_trial(self, events):
+        clock = Clock()
+        return collect_trial(
+            Recognizer(clock, events), GestureType.OPEN_PALM, 1, 1.0, clock=clock
+        )
+
+    def test_single_expected_event_passes(self):
+        row = self.run_trial([event(GestureType.OPEN_PALM)])
+        self.assertEqual(row.outcome, "correct")
+        self.assertEqual(row.event_count, 1)
+        self.assertEqual(row.cue_to_first_event_ms, 100)
+
+    def test_wrong_event_then_correct_does_not_pass(self):
+        row = self.run_trial([event(GestureType.PINCH), event(GestureType.OPEN_PALM)])
+        self.assertEqual(row.outcome, "extra_events")
+        self.assertEqual(row.recognized_gesture, "pinch")
+        self.assertEqual(len(json.loads(row.observed_events)), 2)
+
+    def test_repeated_correct_event_fails(self):
+        row = self.run_trial([event(GestureType.OPEN_PALM)] * 2)
+        self.assertEqual(row.outcome, "extra_events")
+
+    def test_no_event_low_confidence_and_wrong_gesture(self):
+        for events, expected in (
+            ([], "no_event"),
+            ([event(GestureType.OPEN_PALM, 0.4)], "low_confidence"),
+            ([event(GestureType.PINCH)], "wrong_gesture"),
+        ):
+            with self.subTest(outcome=expected):
+                self.assertEqual(self.run_trial(events).outcome, expected)
+
+    def test_interrupt_keeps_events_but_is_excluded_from_completed(self):
+        row = self.run_trial([event(GestureType.OPEN_PALM), KeyboardInterrupt()])
+        self.assertEqual(row.outcome, "aborted")
+        self.assertEqual(row.event_count, 1)
+        self.assertEqual(summarize([row])["open_palm"]["completed"], 0)
+
+    def test_camera_failure_is_explicit(self):
+        row = self.run_trial([RuntimeError("camera disconnected")])
+        self.assertEqual(row.outcome, "camera_error")
+        self.assertIn("disconnected", row.error)
+
+    def test_summary_counts_timeouts_and_wrong_results_in_denominator(self):
+        rows = [
+            self.run_trial([event(GestureType.OPEN_PALM)]),
+            self.run_trial([]),
+            self.run_trial([event(GestureType.PINCH)]),
+            self.run_trial([RuntimeError("camera")]),
+        ]
+        summary = summarize(rows)
+        self.assertEqual(summary["open_palm"]["completed"], 3)
+        self.assertEqual(summary["open_palm"]["correct_fraction"], 1 / 3)
+        self.assertIsNone(summary["pinch"]["correct_fraction"])
+
+    def test_suppressed_held_hand_does_not_count_as_removed(self):
+        clock = Clock()
+        recognizer = Recognizer(clock, [GestureEvent(handedness="Right")] * 40)
+        self.assertFalse(wait_for_clear(recognizer, clock=clock, timeout=2))
+
+    def test_no_hand_for_one_second_allows_next_trial(self):
+        clock = Clock()
+        self.assertTrue(wait_for_clear(Recognizer(clock, []), clock=clock, timeout=2))
+
+
+if __name__ == "__main__":
+    unittest.main()

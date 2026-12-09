@@ -1,0 +1,285 @@
+"""Member one's human-operated acceptance test; never run by unittest discovery.
+
+Run from the repository root after installing the package:
+    python tests/manual_gesture_check.py --tester member1 --output-dir .venv/gesture-results
+
+Each gesture has 20 trials by default. Take your hand out of the image between
+trials. Each trial observes the entire response window, including extra events.
+No audio player or UI is involved; these are recognition measurements only.
+Cue-to-event time includes human reaction and is NOT system command latency.
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import math
+import time
+from collections.abc import Callable, Sequence
+from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+
+from mediapipe_hands_music.gesture_mediapipe import MediaPipeGestureRecognizer
+from mediapipe_hands_music.interfaces import GestureRecognizer
+from mediapipe_hands_music.models import GestureEvent, GestureType
+
+GESTURES = (
+    GestureType.OPEN_PALM,
+    GestureType.SWIPE_LEFT,
+    GestureType.SWIPE_RIGHT,
+    GestureType.PINCH,
+)
+INSTRUCTIONS = {
+    GestureType.OPEN_PALM: "五指张开，保持约半秒，随后收回手",
+    GestureType.SWIPE_LEFT: "张开手向自己的左侧快速水平挥动，不要先停留张开",
+    GestureType.SWIPE_RIGHT: "张开手向自己的右侧快速水平挥动，不要先停留张开",
+    GestureType.PINCH: "拇指与食指捏合，保持约半秒，随后收回手",
+}
+COMPLETE_OUTCOMES = {
+    "correct",
+    "wrong_gesture",
+    "no_event",
+    "extra_events",
+    "low_confidence",
+}
+
+
+@dataclass(frozen=True)
+class TrialResult:
+    trial: int
+    started_utc: str
+    expected_gesture: str
+    recognized_gesture: str
+    confidence: float
+    event_count: int
+    cue_to_first_event_ms: float | None
+    outcome: str
+    observed_events: str
+    error: str = ""
+
+
+def collect_trial(
+    recognizer: GestureRecognizer,
+    expected: GestureType,
+    trial: int,
+    seconds: float,
+    *,
+    clock: Callable[[], float] = time.monotonic,
+) -> TrialResult:
+    """Score the first event and keep observing to catch unintended repeats."""
+    events: list[GestureEvent] = []
+    elapsed_ms: float | None = None
+    started_utc = datetime.now(timezone.utc).isoformat()
+    start = clock()
+    failure, error = "", ""
+    try:
+        while clock() - start < seconds:
+            event = recognizer.read_event()
+            if event.gesture is not GestureType.NONE:
+                if not events:
+                    elapsed_ms = round((clock() - start) * 1000, 2)
+                events.append(event)
+    except KeyboardInterrupt:
+        failure, error = "aborted", "operator interrupted trial"
+    except (RuntimeError, OSError, ValueError) as exc:
+        failure, error = "camera_error", str(exc)
+
+    if failure:
+        outcome = failure
+    elif not events:
+        outcome = "no_event"
+    elif len(events) > 1:
+        outcome = "extra_events"
+    elif events[0].confidence < 0.6:
+        outcome = "low_confidence"
+    elif events[0].gesture is not expected:
+        outcome = "wrong_gesture"
+    else:
+        outcome = "correct"
+    return TrialResult(
+        trial=trial,
+        started_utc=started_utc,
+        expected_gesture=expected.value,
+        recognized_gesture=events[0].gesture.value
+        if events
+        else GestureType.NONE.value,
+        confidence=events[0].confidence if events else 0.0,
+        event_count=len(events),
+        cue_to_first_event_ms=elapsed_ms,
+        outcome=outcome,
+        observed_events=json.dumps([e.to_dict() for e in events], ensure_ascii=False),
+        error=error,
+    )
+
+
+def wait_for_clear(
+    recognizer: GestureRecognizer,
+    *,
+    clock: Callable[[], float] = time.monotonic,
+    timeout: float = 15.0,
+) -> bool:
+    """Require one second without a detected hand before the next cue.
+
+    A suppressed held pose has handedness, so NONE alone is insufficient.
+    If MediaPipe supplies no handedness, a definite gesture still resets this
+    timer; no automatic reset can replace following the hand-removal prompt.
+    """
+    start = clock()
+    clear_since: float | None = None
+    while clock() - start < timeout:
+        event = recognizer.read_event()
+        now = clock()
+        if event.gesture is GestureType.NONE and event.handedness is None:
+            if clear_since is None:
+                clear_since = now
+            elif now - clear_since >= 1.0:
+                return True
+        else:
+            clear_since = None
+    return False
+
+
+def summarize(results: Sequence[TrialResult]) -> dict:
+    summary = {}
+    for gesture in GESTURES:
+        rows = [row for row in results if row.expected_gesture == gesture.value]
+        completed = [row for row in rows if row.outcome in COMPLETE_OUTCOMES]
+        correct = sum(row.outcome == "correct" for row in completed)
+        summary[gesture.value] = {
+            "completed": len(completed),
+            "correct": correct,
+            "correct_fraction": correct / len(completed) if completed else None,
+            "outcomes": {
+                name: sum(row.outcome == name for row in rows)
+                for name in sorted(COMPLETE_OUTCOMES | {"aborted", "camera_error"})
+            },
+        }
+    return summary
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="真人手势验收：四种手势各 20 次，保存 CSV 与汇总"
+    )
+    parser.add_argument("--tester", required=True, help="测试人代号")
+    parser.add_argument(
+        "--output-dir", type=Path, required=True, help="结果目录，不覆盖已有记录"
+    )
+    parser.add_argument("--trials", type=int, default=20, help="每种手势次数")
+    parser.add_argument(
+        "--seconds", type=float, default=6.0, help="每次动作完整观察时间"
+    )
+    parser.add_argument("--camera", type=int, default=0)
+    parser.add_argument("--notes", default="", help="光照、距离、角度等实验条件")
+    parser.add_argument(
+        "--gesture", choices=[g.value for g in GESTURES], help="仅测试指定手势"
+    )
+    args = parser.parse_args(argv)
+    if not args.tester.strip():
+        parser.error("--tester 不能为空")
+    if (
+        args.trials < 1
+        or not math.isfinite(args.seconds)
+        or args.seconds <= 0
+        or args.camera < 0
+    ):
+        parser.error("次数、观察时间必须为正值，摄像头编号不能为负数")
+
+    args.output_dir.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S_%fZ")
+    csv_path = args.output_dir / f"gesture_trials_{stamp}.csv"
+    summary_path = args.output_dir / f"gesture_summary_{stamp}.json"
+    recognizer = MediaPipeGestureRecognizer(args.camera)
+    results: list[TrialResult] = []
+    gestures = (GestureType(args.gesture),) if args.gesture else GESTURES
+    planned_trials = len(gestures) * args.trials
+    session_error = ""
+    exit_code = 0
+    print(f"将测试 {planned_trials} 次。CSV: {csv_path}", flush=True)
+    print(
+        "只测手势识别，不测音乐播放。每次只做一个动作，并在下次提示前将手移出画面。",
+        flush=True,
+    )
+    try:
+        with csv_path.open("x", newline="", encoding="utf-8-sig") as stream:
+            writer = csv.DictWriter(
+                stream,
+                fieldnames=[*TrialResult.__dataclass_fields__, "tester", "notes"],
+            )
+            writer.writeheader()
+            stream.flush()
+            input("准备好后按 Enter 打开摄像头；Ctrl+C 取消：")
+            recognizer.start()
+            for gesture in gestures:
+                print(f"\n下一组：{gesture.value}，{INSTRUCTIONS[gesture]}", flush=True)
+                input("阅读动作要求后按 Enter 开始这一组：")
+                for index in range(1, args.trials + 1):
+                    print(
+                        f"\n[{gesture.value} {index}/{args.trials}] 准备：请将手移出画面……",
+                        flush=True,
+                    )
+                    if not wait_for_clear(recognizer):
+                        raise RuntimeError(
+                            "准备阶段未能确认手已移出画面；本次尚未开始计分，请收手后重测"
+                        )
+                    print(
+                        f">>> 现在做动作：{INSTRUCTIONS[gesture]}（观察 {args.seconds:g} 秒）",
+                        flush=True,
+                    )
+                    result = collect_trial(
+                        recognizer, gesture, len(results) + 1, args.seconds
+                    )
+                    results.append(result)
+                    writer.writerow(
+                        asdict(result) | {"tester": args.tester, "notes": args.notes}
+                    )
+                    stream.flush()
+                    print(
+                        f"结果：{result.outcome}，识别={result.recognized_gesture}，事件数={result.event_count}",
+                        flush=True,
+                    )
+                    if result.outcome in {"aborted", "camera_error"}:
+                        session_error = result.error
+                        exit_code = 130 if result.outcome == "aborted" else 1
+                        return exit_code
+    except (KeyboardInterrupt, EOFError):
+        session_error, exit_code = "测试人中断或控制台输入关闭", 130
+    except (OSError, RuntimeError, ValueError) as exc:
+        session_error, exit_code = str(exc), 1
+        print(f"测试停止：{exc}", flush=True)
+    finally:
+        try:
+            recognizer.stop()
+        finally:
+            completed = sum(row.outcome in COMPLETE_OUTCOMES for row in results)
+            summary = {
+                "tester": args.tester,
+                "notes": args.notes,
+                "planned_trials": planned_trials,
+                "completed_trials": completed,
+                "session_complete": completed == planned_trials and not session_error,
+                "session_error": session_error,
+                "csv": str(csv_path),
+                "metric": "一次观察窗口中恰好输出一次正确且置信度至少 0.6 的手势才算通过",
+                "timing_note": "cue_to_first_event_ms 包括人的反应时间，不是系统命令响应时间",
+                "gestures": summarize(results),
+            }
+            with summary_path.open("x", encoding="utf-8") as stream:
+                json.dump(summary, stream, ensure_ascii=False, indent=2)
+            print(
+                f"\n完成 {completed}/{planned_trials} 次。汇总：{summary_path}",
+                flush=True,
+            )
+            for gesture in gestures:
+                row = summary["gestures"][gesture.value]
+                print(
+                    f"{gesture.value}: 正确 {row['correct']}/{row['completed']}",
+                    flush=True,
+                )
+    return exit_code
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
