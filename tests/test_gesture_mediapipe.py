@@ -407,6 +407,32 @@ class AdapterTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "start"):
             self.recognizer.read_event()
 
+    def test_debug_frame_is_opt_in_and_cleared_on_stop(self):
+        self.recognizer.start()
+        self.recognizer.read_event()
+        self.assertIsNone(self.recognizer.debug_frame)
+        preview = module.MediaPipeGestureRecognizer(
+            model_path=self.model, retain_debug_frame=True
+        )
+        self.addCleanup(preview.stop)
+        preview.start()
+        preview.read_event()
+        self.assertIs(preview.debug_frame, self.frame)
+        preview.stop()
+        self.assertIsNone(preview.debug_frame)
+
+    def test_debug_frame_is_cleared_on_camera_failure(self):
+        preview = module.MediaPipeGestureRecognizer(
+            model_path=self.model, retain_debug_frame=True
+        )
+        self.addCleanup(preview.stop)
+        preview.start()
+        preview.read_event()
+        self.camera.read.return_value = (False, None)
+        with self.assertRaises(RuntimeError):
+            preview.read_event()
+        self.assertIsNone(preview.debug_frame)
+
     def test_missing_model_does_not_open_camera(self):
         self.model.unlink()
         with self.assertRaisesRegex(FileNotFoundError, "download-model"):

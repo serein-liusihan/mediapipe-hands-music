@@ -373,6 +373,7 @@ class MediaPipeGestureRecognizer:
         model_path: str | Path | None = None,
         mirror: bool = True,
         config: GestureConfig | None = None,
+        retain_debug_frame: bool = False,
     ) -> None:
         if not isinstance(camera_index, int) or camera_index < 0:
             raise ValueError("camera_index must be a nonnegative integer")
@@ -382,12 +383,23 @@ class MediaPipeGestureRecognizer:
         )
         self.mirror = mirror
         self.config = config or GestureConfig()
+        self._retain_debug_frame = retain_debug_frame
+        self._debug_frame: Any = None
         self._camera: Any = None
         self._landmarker: Any = None
         self._cv2: Any = None
         self._mp: Any = None
         self._last_video_ms = -1
         self._detector = LandmarkGestureDetector(self.config)
+
+    @property
+    def debug_frame(self) -> Any:
+        """Latest mirrored BGR frame for an opt-in local diagnostic viewer.
+
+        None by default and after stop/error. Copy before drawing on it.
+        This adapter does not display or save images.
+        """
+        return self._debug_frame
 
     @property
     def diagnostics(self) -> dict[str, Any]:
@@ -443,6 +455,8 @@ class MediaPipeGestureRecognizer:
                 raise RuntimeError("Camera frame unavailable; check camera connection")
             if self.mirror:
                 frame = self._cv2.flip(frame, 1)
+            if self._retain_debug_frame:
+                self._debug_frame = frame
             height, width = frame.shape[:2]
             rgb = self._cv2.cvtColor(frame, self._cv2.COLOR_BGR2RGB)
             image = self._mp.Image(image_format=self._mp.ImageFormat.SRGB, data=rgb)
@@ -466,6 +480,7 @@ class MediaPipeGestureRecognizer:
     def stop(self) -> None:
         camera, landmarker = self._camera, self._landmarker
         self._camera = self._landmarker = None
+        self._debug_frame = None
         try:
             if camera is not None:
                 camera.release()
