@@ -1,0 +1,82 @@
+import tempfile
+import unittest
+from pathlib import Path
+
+from mediapipe_hands_music.demo import DemoGestureRecognizer, DemoPlayer, DemoUI
+from mediapipe_hands_music.logging_utils import CsvTestLogger
+from mediapipe_hands_music.models import GestureEvent, GestureType, MusicCommand, PlayerCommand, PlayerStatus
+from mediapipe_hands_music.service import GestureMusicService
+
+
+class RecordingPlayer(DemoPlayer):
+    def __init__(self):
+        super().__init__()
+        self.commands = []
+
+    def execute(self, command: PlayerCommand) -> PlayerStatus:
+        self.commands.append(command.command)
+        return super().execute(command)
+
+
+class ServiceTests(unittest.TestCase):
+    def make_service(self, player=None, threshold=0.6):
+        player = player or RecordingPlayer()
+        service = GestureMusicService(
+            DemoGestureRecognizer(), player, DemoUI(),
+            confidence_threshold=threshold,
+        )
+        return service, player
+
+    def test_open_palm_toggles_play_pause(self):
+        service, player = self.make_service()
+        service.start()
+        service.process_event(GestureEvent(GestureType.OPEN_PALM, 0.9, "t1"))
+        service.process_event(GestureEvent(GestureType.OPEN_PALM, 0.9, "t2"))
+        self.assertEqual(player.commands, [MusicCommand.PLAY, MusicCommand.PAUSE])
+        service.stop()
+
+    def test_low_confidence_does_not_call_player(self):
+        service, player = self.make_service()
+        service.start()
+        record = service.process_event(GestureEvent(GestureType.PINCH, 0.4, "t1"))
+        self.assertEqual(player.commands, [])
+        self.assertFalse(record.command_success)
+        self.assertEqual(record.notes, "below_confidence_threshold")
+        service.stop()
+
+    def test_same_observation_is_ignored(self):
+        service, player = self.make_service()
+        service.start()
+        event = GestureEvent(GestureType.SWIPE_RIGHT, 0.9, "same")
+        service.process_event(event)
+        self.assertIsNone(service.process_event(event))
+        self.assertEqual(player.commands, [MusicCommand.NEXT])
+        service.stop()
+
+    def test_swipe_and_pinch_commands(self):
+        service, player = self.make_service()
+        service.start()
+        service.process_event(GestureEvent(GestureType.SWIPE_LEFT, 0.9, "t1"))
+        service.process_event(GestureEvent(GestureType.SWIPE_RIGHT, 0.9, "t2"))
+        service.process_event(GestureEvent(GestureType.PINCH, 0.9, "t3"))
+        self.assertEqual(player.commands, [
+            MusicCommand.PREVIOUS, MusicCommand.NEXT, MusicCommand.TOGGLE_MUTE,
+        ])
+        service.stop()
+
+    def test_test_record_is_written(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "records.csv"
+            player = RecordingPlayer()
+            service = GestureMusicService(
+                DemoGestureRecognizer(), player, DemoUI(), CsvTestLogger(path),
+            )
+            service.start()
+            service.process_event(GestureEvent(GestureType.SWIPE_RIGHT, 0.9, "t1"))
+            service.stop()
+            self.assertIn("recognized_gesture", path.read_text(encoding="utf-8-sig"))
+            self.assertIn("swipe_right", path.read_text(encoding="utf-8-sig"))
+
+
+if __name__ == "__main__":
+    unittest.main()
