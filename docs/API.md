@@ -32,17 +32,24 @@ GestureRecognizer.stop()
 | `confidence` | `float` | 0.0 到 1.0 |
 | `timestamp` | `str` | ISO 8601 时间戳；演示适配器也可使用唯一字符串 |
 | `handedness` | `str \| None` | 左手/右手，可选 |
+| `frame` | `Any \| None` | 当前摄像头画面帧，可选；推荐 OpenCV BGR numpy 数组 |
 
-JSON 示例：
+JSON 示例（`frame` 在序列化时只输出元数据，不含像素数据）：
 
 ```json
 {
   "gesture": "swipe_right",
   "confidence": 0.93,
   "timestamp": "2026-12-09T08:20:00.000+00:00",
-  "handedness": "Right"
+  "handedness": "Right",
+  "frame": {"type": "ndarray", "shape": [480, 640, 3], "dtype": "uint8"}
 }
 ```
+
+> **成员一注意**：若希望界面显示实时画面，在创建 `GestureEvent` 时把当前帧传入 `frame` 参数，例如
+> `GestureEvent(gesture=..., confidence=..., timestamp=..., frame=annotated_frame)`。
+> `annotated_frame` 通常是画好了手势骨架的 BGR 数组。集成层会把它透传给 `UISnapshot.frame`。
+> 帧不会被写入 CSV 日志或 JSON，只用于界面显示。
 
 ## 3. PlayerCommand：集成层发送给成员二
 
@@ -67,6 +74,16 @@ JSON 示例：
 
 ## 5. UISnapshot：集成层发送给成员三
 
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `gesture` | `GestureType` | 当前识别到的手势 |
+| `confidence` | `float` | 识别置信度 |
+| `player` | `PlayerStatus` | 播放器状态（见第 4 节） |
+| `message` | `str` | 提示信息或错误原因 |
+| `frame` | `Any \| None` | 当前摄像头画面帧，来自 `GestureEvent.frame`；无画面时为 `None` |
+
+JSON 示例（`frame` 在序列化时只输出元数据，不含像素数据）：
+
 ```json
 {
   "gesture": "open_palm",
@@ -81,11 +98,17 @@ JSON 示例：
     "success": true,
     "error": ""
   },
-  "message": "命令执行成功"
+  "message": "命令执行成功",
+  "frame": {"type": "ndarray", "shape": [480, 640, 3], "dtype": "uint8"}
 }
 ```
 
 界面至少展示：当前手势、识别置信度、播放状态、歌曲名称、静音状态和错误提示。
+
+> **成员三注意**：真实画面请从 `snapshot.frame` 读取（原始对象，通常是 BGR numpy 数组），
+> 用 OpenCV 显示前可按需转换为 RGB。`snapshot.to_dict()` 里的 `frame` 只是元数据，
+> 不能用来显示画面。若 `frame is None`，界面显示占位符即可。
+> 这解决了此前"摄像头窗口空白"的问题——数据是通的，只差成员一传入画面帧。
 
 ## 6. 去重与阈值
 
