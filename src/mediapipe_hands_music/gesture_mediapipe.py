@@ -107,6 +107,8 @@ class LandmarkGestureDetector:
         self._last_emit = -math.inf
         self._last_frame: float | None = None
         self._last_hand: str | None = None
+        self._pending_hand: str | None = None
+        self._pending_hand_since = 0.0
         self._last_center: Point | None = None
         self._last_scale: float | None = None
         self._last_timestamp: datetime | None = None
@@ -175,6 +177,27 @@ class LandmarkGestureDetector:
             self._latched = GestureType.NONE
             self._release_since = None
 
+    def _track_hand(self, hand: str | None, now: float) -> bool:
+        """Debounce handedness labels; they are classifications, not track IDs.
+
+        Collect motion during an uncertain label, but do not emit until it
+        returns to the established label or stays changed for 0.15 seconds.
+        A sustained change resets motion before accepting the new hand.
+        """
+        if self._last_hand is None:
+            self._last_hand = hand
+        if hand is None or hand == self._last_hand:
+            self._pending_hand = None
+            return True
+        if hand != self._pending_hand:
+            self._pending_hand, self._pending_hand_since = hand, now
+        if now - self._pending_hand_since < 0.15:
+            return False
+        self._clear_motion()
+        self._last_hand, self._pending_hand = hand, None
+        self.diagnostics["reset"] = "stable_hand_change"
+        return True
+
     def _swipe(self) -> GestureType:
         if len(self._history) < 3:
             self.diagnostics["motion"] = "need_more_frames"
@@ -229,11 +252,11 @@ class LandmarkGestureDetector:
         if (
             self._last_frame is not None
             and now - self._last_frame > self.config.max_frame_gap
-            or handedness != self._last_hand
         ):
             self._clear_motion()
-            self.diagnostics["reset"] = "frame_gap_or_hand_changed"
-        self._last_frame, self._last_hand = now, handedness
+            self._pending_hand = None
+            self.diagnostics["reset"] = "frame_gap"
+        self._last_frame = now
         valid = (
             landmarks is not None
             and len(landmarks) == 21
@@ -250,6 +273,7 @@ class LandmarkGestureDetector:
         if not valid or scale < 0.02:
             self.diagnostics["reset"] = "no_valid_hand"
             self._clear_motion()
+            self._last_hand = self._pending_hand = None
             self._release(GestureType.NONE, now)
             return self._event(GestureType.NONE, 0.0, None)
 
@@ -262,7 +286,9 @@ class LandmarkGestureDetector:
         ):
             self._clear_motion()
             self.diagnostics["reset"] = "tracking_jump"
+        hand_stable = self._track_hand(handedness, now)
         self._last_center, self._last_scale = center, scale
+        self.diagnostics["hand_label_stable"] = hand_stable
         pinch = _distance(landmarks[4], landmarks[8]) / scale
         if pinch <= self.config.pinch_ratio:
             pose = GestureType.PINCH
@@ -295,6 +321,7 @@ class LandmarkGestureDetector:
             swipe = self._swipe()
             if (
                 swipe is not GestureType.NONE
+                and hand_stable
                 and now - self._last_emit >= self.config.cooldown_seconds
             ):
                 self._last_emit = now
@@ -320,6 +347,7 @@ class LandmarkGestureDetector:
             self._candidate, self._candidate_since = pose, now
         if (
             pose is not GestureType.NONE
+            and hand_stable
             and pose is not self._latched
             and now - self._candidate_since >= self.config.hold_seconds
             and now - self._last_emit >= self.config.cooldown_seconds

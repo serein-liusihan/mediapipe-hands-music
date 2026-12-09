@@ -237,16 +237,52 @@ class DetectorTests(unittest.TestCase):
         ]
         self.assertEqual(valid_events(events), [])
 
-    def test_hand_switch_and_tracking_loss_do_not_bridge_swipe(self):
-        for middle in (None, "Left"):
+    def test_tracking_loss_does_not_bridge_swipe(self):
+        self.detector.detect(palm(), now=0, handedness="Right")
+        self.detector.detect(palm(dx=0.08), now=0.05, handedness="Right")
+        self.detector.detect(None, now=0.10)
+        event = self.detector.detect(palm(dx=0.25), now=0.15, handedness="Right")
+        self.assertIs(event.gesture, GestureType.NONE)
+
+    def test_alternating_hand_labels_preserve_continuous_swipes(self):
+        for direction, expected in (
+            (-1, GestureType.SWIPE_LEFT),
+            (1, GestureType.SWIPE_RIGHT),
+        ):
             detector = module.LandmarkGestureDetector()
-            detector.detect(palm(), now=0, handedness="Right")
-            detector.detect(palm(dx=0.08), now=0.05, handedness="Right")
-            detector.detect(
-                None if middle is None else palm(dx=0.14), now=0.10, handedness=middle
+            events = [
+                detector.detect(
+                    palm(dx=direction * i * 0.025),
+                    now=i * 0.04,
+                    handedness="Left" if i % 2 else "Right",
+                )
+                for i in range(9)
+            ]
+            self.assertEqual(valid_events(events), [expected])
+
+    def test_sustained_hand_change_does_not_bridge_swipe(self):
+        events = [self.detector.detect(palm(), now=0, handedness="Right")]
+        events += [
+            self.detector.detect(palm(dx=dx), now=now, handedness="Left")
+            for dx, now in (
+                (0.04, 0.05),
+                (0.08, 0.10),
+                (0.13, 0.15),
+                (0.18, 0.21),
+                (0.22, 0.26),
             )
-            event = detector.detect(palm(dx=0.25), now=0.15, handedness="Right")
-            self.assertIs(event.gesture, GestureType.NONE)
+        ]
+        self.assertEqual(valid_events(events), [])
+        self.assertEqual(self.detector._last_hand, "Left")
+
+    def test_label_flicker_does_not_hide_a_tracking_jump(self):
+        events = [
+            self.detector.detect(
+                palm(dx=dx), now=i * 0.04, handedness="Left" if i % 2 else "Right"
+            )
+            for i, dx in enumerate((0, 0.02, 0.5, 0.52, 0.53))
+        ]
+        self.assertEqual(valid_events(events), [])
 
     def test_long_frame_gap_does_not_count_as_hold(self):
         self.detector.detect(palm(), now=0)
