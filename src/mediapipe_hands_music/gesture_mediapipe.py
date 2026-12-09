@@ -1,0 +1,462 @@
+"""Member one's camera adapter and four-gesture detector.
+
+Setup (Python 3.10+, in the project's virtual environment)::
+
+    python -m pip install -e ".[vision]"
+    python -m mediapipe_hands_music.gesture_mediapipe --download-model
+    python -m mediapipe_hands_music.gesture_mediapipe
+
+The command prints GestureEvent JSON; Ctrl+C releases the camera. It does not
+play music or implement a GUI. Integration: instantiate
+MediaPipeGestureRecognizer(), then call start(), read_event(), stop().
+
+Uses MediaPipe Tasks Hand Landmarker (VIDEO mode), not mp.solutions. The model
+is stored under sys.prefix/share (normally .venv/share), outside tracked code.
+An explicit model_path can be supplied when integrating with another runtime.
+
+Controls: hold five fingers open briefly; relax the hand before repeating.
+Swipe an open hand horizontally in under half a second. Left/right use the
+mirrored camera view by default. Pinch thumb and index, release to repeat.
+Only one hand is tracked. Scores are geometric heuristics, NOT calibrated
+probabilities or MediaPipe handedness scores. Thresholds need real-user tuning.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import importlib
+import json
+import math
+import sys
+import tempfile
+import time
+import urllib.request
+from collections import deque
+from collections.abc import Sequence
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+from .models import GestureEvent, GestureType
+
+MODEL_URL = (
+    "https://storage.googleapis.com/mediapipe-models/hand_landmarker/"
+    "hand_landmarker/float16/1/hand_landmarker.task"
+)
+MODEL_SHA256 = "fbc2a30080c3c557093b5ddfc334698132eb341044ccee322ccf8bcf3607cde1"
+Point = tuple[float, float]
+
+
+def default_model_path() -> Path:
+    return Path(sys.prefix) / "share" / "mediapipe_hands_music" / "hand_landmarker.task"
+
+
+@dataclass(frozen=True, slots=True)
+class GestureConfig:
+    """Distances use image width or palm size; durations are seconds."""
+
+    hold_seconds: float = 0.35
+    release_seconds: float = 0.20
+    cooldown_seconds: float = 0.65
+    swipe_window: float = 0.50
+    swipe_distance: float = 0.18
+    swipe_speed: float = 0.45
+    pinch_ratio: float = 0.32
+    max_frame_gap: float = 0.25
+
+    def __post_init__(self) -> None:
+        for name in self.__dataclass_fields__:
+            value = getattr(self, name)
+            if not math.isfinite(value) or value <= 0:
+                raise ValueError(f"{name} must be finite and positive")
+
+
+def _distance(a: Point, b: Point) -> float:
+    return math.hypot(a[0] - b[0], a[1] - b[1])
+
+
+def _angle(a: Point, b: Point, c: Point) -> float:
+    ab = (a[0] - b[0], a[1] - b[1])
+    cb = (c[0] - b[0], c[1] - b[1])
+    length = math.hypot(*ab) * math.hypot(*cb)
+    if length < 1e-10:
+        return 0.0
+    cosine = (ab[0] * cb[0] + ab[1] * cb[1]) / length
+    return math.degrees(math.acos(max(-1.0, min(1.0, cosine))))
+
+
+class LandmarkGestureDetector:
+    """Hardware-free geometry and temporal filtering.
+
+    detect() accepts 21 (x, y) points in image-width units; the adapter corrects
+    the y aspect ratio. Suppressed/uncertain observations return NONE, so a
+    held pose does not toggle the existing service on every camera frame.
+    Every call receives a distinct ISO 8601 UTC timestamp, even for NONE.
+    """
+
+    def __init__(self, config: GestureConfig | None = None) -> None:
+        self.config = config or GestureConfig()
+        self._history: deque[tuple[float, float, float]] = deque(maxlen=120)
+        self._candidate = GestureType.NONE
+        self._candidate_since = 0.0
+        self._latched = GestureType.NONE
+        self._release_since: float | None = None
+        self._last_emit = -math.inf
+        self._last_frame: float | None = None
+        self._last_hand: str | None = None
+        self._last_center: Point | None = None
+        self._last_scale: float | None = None
+        self._last_timestamp: datetime | None = None
+
+    def _event(
+        self, gesture: GestureType, score: float, hand: str | None
+    ) -> GestureEvent:
+        stamp = datetime.now(timezone.utc)
+        if self._last_timestamp is not None and stamp <= self._last_timestamp:
+            stamp = self._last_timestamp + timedelta(microseconds=1)
+        self._last_timestamp = stamp
+        return GestureEvent(
+            gesture, score, stamp.isoformat(timespec="microseconds"), hand
+        )
+
+    @staticmethod
+    def _pose(points: Sequence[Point], scale: float) -> tuple[GestureType, float]:
+        angles = [
+            _angle(points[mcp], points[pip], points[tip])
+            for mcp, pip, tip in ((5, 6, 8), (9, 10, 12), (13, 14, 16), (17, 18, 20))
+        ]
+        extended = all(
+            angle >= 150
+            and _distance(points[tip], points[0])
+            > 1.12 * _distance(points[pip], points[0])
+            for angle, pip, tip in zip(angles, (6, 10, 14, 18), (8, 12, 16, 20))
+        )
+        thumb_open = (
+            _angle(points[2], points[3], points[4]) >= 145
+            and _distance(points[4], points[5]) / scale >= 0.55
+        )
+        if extended and thumb_open:
+            return GestureType.OPEN_PALM, 0.65 + 0.35 * (min(angles) - 150) / 30
+        return GestureType.NONE, 0.0
+
+    def _clear_motion(self) -> None:
+        self._history.clear()
+        self._candidate = GestureType.NONE
+        self._last_center = None
+        self._last_scale = None
+
+    def _release(self, pose: GestureType, now: float) -> None:
+        if pose is self._latched:
+            self._release_since = None
+        elif self._release_since is None:
+            self._release_since = now
+        elif now - self._release_since >= self.config.release_seconds:
+            self._latched = GestureType.NONE
+            self._release_since = None
+
+    def _swipe(self) -> GestureType:
+        if len(self._history) < 3:
+            return GestureType.NONE
+        first, last = self._history[0], self._history[-1]
+        duration = last[0] - first[0]
+        dx, dy = last[1] - first[1], last[2] - first[2]
+        path = sum(
+            abs(b[1] - a[1]) for a, b in zip(self._history, list(self._history)[1:])
+        )
+        if (
+            duration < 0.10
+            or abs(dx) < self.config.swipe_distance
+            or abs(dx) / duration < self.config.swipe_speed
+            or abs(dy) > abs(dx) * 0.60
+            or abs(dx) < path * 0.80
+        ):
+            return GestureType.NONE
+        return GestureType.SWIPE_RIGHT if dx > 0 else GestureType.SWIPE_LEFT
+
+    def detect(
+        self,
+        landmarks: Sequence[Point] | None,
+        *,
+        now: float,
+        handedness: str | None = None,
+    ) -> GestureEvent:
+        if not math.isfinite(now) or (
+            self._last_frame is not None and now < self._last_frame
+        ):
+            raise ValueError("now must be finite and monotonic")
+        if (
+            self._last_frame is not None
+            and now - self._last_frame > self.config.max_frame_gap
+            or handedness != self._last_hand
+        ):
+            self._clear_motion()
+        self._last_frame, self._last_hand = now, handedness
+        valid = (
+            landmarks is not None
+            and len(landmarks) == 21
+            and all(math.isfinite(x) and math.isfinite(y) for x, y in landmarks)
+        )
+        scale = (
+            max(
+                _distance(landmarks[0], landmarks[9]),
+                _distance(landmarks[5], landmarks[17]),
+            )
+            if valid
+            else 0.0
+        )
+        if not valid or scale < 0.02:
+            self._clear_motion()
+            self._release(GestureType.NONE, now)
+            return self._event(GestureType.NONE, 0.0, None)
+
+        center = tuple(
+            sum(landmarks[i][axis] for i in (0, 5, 9, 13, 17)) / 5 for axis in (0, 1)
+        )
+        if self._last_center is not None and (
+            _distance(center, self._last_center) > 0.30
+            or not 0.60 <= scale / self._last_scale <= 1.65
+        ):
+            self._clear_motion()
+        self._last_center, self._last_scale = center, scale
+        pinch = _distance(landmarks[4], landmarks[8]) / scale
+        if pinch <= self.config.pinch_ratio:
+            pose = GestureType.PINCH
+            score = 0.65 + 0.35 * (1 - pinch / self.config.pinch_ratio)
+        else:
+            pose, score = self._pose(landmarks, scale)
+        self._release(pose, now)
+
+        # Swipes take precedence over static open palms. Pinches never swipe.
+        if pose is GestureType.OPEN_PALM:
+            self._history.append((now, *center))
+            while (
+                self._history and now - self._history[0][0] > self.config.swipe_window
+            ):
+                self._history.popleft()
+            swipe = self._swipe()
+            if (
+                swipe is not GestureType.NONE
+                and now - self._last_emit >= self.config.cooldown_seconds
+            ):
+                self._last_emit = now
+                self._latched = GestureType.OPEN_PALM
+                self._history.clear()
+                self._candidate = GestureType.NONE
+                return self._event(swipe, min(1.0, score), handedness)
+            if len(self._history) > 1:
+                motion = max(p[1] for p in self._history) - min(
+                    p[1] for p in self._history
+                )
+                vertical = max(p[2] for p in self._history) - min(
+                    p[2] for p in self._history
+                )
+                if max(motion, vertical) > 0.06:
+                    self._candidate = GestureType.NONE
+                    return self._event(GestureType.NONE, 0.0, handedness)
+        else:
+            self._history.clear()
+
+        if pose is not self._candidate:
+            self._candidate, self._candidate_since = pose, now
+        if (
+            pose is not GestureType.NONE
+            and pose is not self._latched
+            and now - self._candidate_since >= self.config.hold_seconds
+            and now - self._last_emit >= self.config.cooldown_seconds
+        ):
+            self._latched, self._last_emit = pose, now
+            return self._event(pose, min(1.0, score), handedness)
+        return self._event(GestureType.NONE, 0.0, handedness)
+
+
+class MediaPipeGestureRecognizer:
+    """Synchronous GestureRecognizer implementation; use from one thread.
+
+    start/stop are idempotent. Camera/model failures raise descriptive errors;
+    no hand returns NONE. After a read failure resources are closed, and the
+    caller may start again. stop() belongs in the integration caller's finally.
+    With mirror=False swipe directions use the raw image coordinate system.
+    """
+
+    def __init__(
+        self,
+        camera_index: int = 0,
+        *,
+        model_path: str | Path | None = None,
+        mirror: bool = True,
+        config: GestureConfig | None = None,
+    ) -> None:
+        if not isinstance(camera_index, int) or camera_index < 0:
+            raise ValueError("camera_index must be a nonnegative integer")
+        self.camera_index = camera_index
+        self.model_path = (
+            Path(model_path) if model_path is not None else default_model_path()
+        )
+        self.mirror = mirror
+        self.config = config or GestureConfig()
+        self._camera: Any = None
+        self._landmarker: Any = None
+        self._cv2: Any = None
+        self._mp: Any = None
+        self._last_video_ms = -1
+        self._detector = LandmarkGestureDetector(self.config)
+
+    def start(self) -> None:
+        if self._camera is not None:
+            return
+        if not self.model_path.is_file():
+            raise FileNotFoundError(
+                f"Hand model not found: {self.model_path}. Run "
+                "python -m mediapipe_hands_music.gesture_mediapipe --download-model"
+            )
+        try:
+            self._cv2 = importlib.import_module("cv2")
+            self._mp = importlib.import_module("mediapipe")
+        except ImportError as exc:
+            raise RuntimeError(
+                'Install vision dependencies: python -m pip install -e ".[vision]"'
+            ) from exc
+        vision = self._mp.tasks.vision
+        # Read bytes in Python: supports Chinese Windows paths in native loaders.
+        options = vision.HandLandmarkerOptions(
+            base_options=self._mp.tasks.BaseOptions(
+                model_asset_buffer=self.model_path.read_bytes()
+            ),
+            running_mode=vision.RunningMode.VIDEO,
+            num_hands=1,
+            min_hand_detection_confidence=0.6,
+            min_hand_presence_confidence=0.6,
+            min_tracking_confidence=0.6,
+        )
+        try:
+            self._landmarker = vision.HandLandmarker.create_from_options(options)
+            self._camera = self._cv2.VideoCapture(self.camera_index)
+            if not self._camera.isOpened():
+                raise RuntimeError(
+                    f"Cannot open camera {self.camera_index}; check permissions/device use"
+                )
+            self._last_video_ms = -1
+            self._detector = LandmarkGestureDetector(self.config)
+        except BaseException:
+            self.stop()
+            raise
+
+    def read_event(self) -> GestureEvent:
+        if self._camera is None:
+            raise RuntimeError("Call start() before read_event()")
+        try:
+            ok, frame = self._camera.read()
+            if not ok or frame is None or frame.size == 0:
+                raise RuntimeError("Camera frame unavailable; check camera connection")
+            if self.mirror:
+                frame = self._cv2.flip(frame, 1)
+            height, width = frame.shape[:2]
+            rgb = self._cv2.cvtColor(frame, self._cv2.COLOR_BGR2RGB)
+            image = self._mp.Image(image_format=self._mp.ImageFormat.SRGB, data=rgb)
+            now = time.monotonic()
+            video_ms = max(int(now * 1000), self._last_video_ms + 1)
+            self._last_video_ms = video_ms
+            result = self._landmarker.detect_for_video(image, video_ms)
+            if not result.hand_landmarks:
+                return self._detector.detect(None, now=now)
+            points = [(p.x, p.y * height / width) for p in result.hand_landmarks[0]]
+            hand = (
+                result.handedness[0][0].category_name
+                if result.handedness and result.handedness[0]
+                else None
+            )
+            return self._detector.detect(points, now=now, handedness=hand)
+        except BaseException:
+            self.stop()
+            raise
+
+    def stop(self) -> None:
+        camera, landmarker = self._camera, self._landmarker
+        self._camera = self._landmarker = None
+        try:
+            if camera is not None:
+                camera.release()
+        finally:
+            if landmarker is not None:
+                landmarker.close()
+
+
+def download_model(destination: Path) -> None:
+    """Download the official versioned model only on an explicit CLI request."""
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    temporary: Path | None = None
+    digest = hashlib.sha256()
+    try:
+        with (
+            urllib.request.urlopen(MODEL_URL, timeout=60) as response,
+            tempfile.NamedTemporaryFile(dir=destination.parent, delete=False) as output,
+        ):
+            temporary = Path(output.name)
+            while chunk := response.read(1024 * 1024):
+                digest.update(chunk)
+                output.write(chunk)
+        if digest.hexdigest() != MODEL_SHA256:
+            raise RuntimeError("Downloaded model checksum mismatch; please retry")
+        temporary.replace(destination)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Member one: camera to GestureEvent JSON (Ctrl+C to stop)"
+    )
+    parser.add_argument("--camera", type=int, default=0)
+    parser.add_argument("--model", type=Path, default=default_model_path())
+    parser.add_argument(
+        "--download-model", action="store_true", help="download model and exit"
+    )
+    parser.add_argument(
+        "--no-mirror", action="store_true", help="use raw image directions"
+    )
+    parser.add_argument(
+        "--seconds", type=float, default=None, help="stop after this many seconds"
+    )
+    parser.add_argument(
+        "--all-events", action="store_true", help="also print suppressed/NONE frames"
+    )
+    args = parser.parse_args(argv)
+    if args.camera < 0:
+        parser.error("--camera must be nonnegative")
+    if args.seconds is not None and (
+        not math.isfinite(args.seconds) or args.seconds <= 0
+    ):
+        parser.error("--seconds must be finite and positive")
+    recognizer = MediaPipeGestureRecognizer(
+        args.camera, model_path=args.model, mirror=not args.no_mirror
+    )
+    try:
+        if args.download_model:
+            download_model(args.model)
+            print(f"Model saved: {args.model}")
+            return 0
+        recognizer.start()
+        print(
+            "Ready. Open palm / swipe left / swipe right / pinch. Ctrl+C to stop.",
+            file=sys.stderr,
+        )
+        started = time.monotonic()
+        while args.seconds is None or time.monotonic() - started < args.seconds:
+            event = recognizer.read_event()
+            if args.all_events or event.gesture is not GestureType.NONE:
+                print(json.dumps(event.to_dict(), ensure_ascii=False), flush=True)
+    except KeyboardInterrupt:
+        return 0
+    except Exception as exc:  # noqa: BLE001 -- terminal boundary reports backend errors
+        print(f"Gesture recognizer error: {exc}", file=sys.stderr)
+        return 1
+    finally:
+        recognizer.stop()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

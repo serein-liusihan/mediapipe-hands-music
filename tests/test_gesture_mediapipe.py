@@ -1,0 +1,399 @@
+"""Member one's deterministic tests; no camera, model, or vision install needed."""
+
+import contextlib
+import hashlib
+import io
+import math
+import tempfile
+import unittest
+from datetime import datetime, timezone
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+
+from mediapipe_hands_music import gesture_mediapipe as module
+from mediapipe_hands_music.demo import DemoPlayer
+from mediapipe_hands_music.models import GestureType, MusicCommand
+from mediapipe_hands_music.service import GestureMusicService
+
+
+def palm(dx=0.0, dy=0.0):
+    points = [
+        (0.50, 0.80),
+        (0.43, 0.73),
+        (0.37, 0.66),
+        (0.30, 0.59),
+        (0.23, 0.52),
+        (0.43, 0.60),
+        (0.43, 0.48),
+        (0.43, 0.37),
+        (0.43, 0.26),
+        (0.50, 0.58),
+        (0.50, 0.44),
+        (0.50, 0.31),
+        (0.50, 0.18),
+        (0.57, 0.60),
+        (0.57, 0.47),
+        (0.57, 0.36),
+        (0.57, 0.25),
+        (0.64, 0.64),
+        (0.64, 0.54),
+        (0.64, 0.45),
+        (0.64, 0.36),
+    ]
+    return [(x + dx, y + dy) for x, y in points]
+
+
+def pinch():
+    points = palm()
+    points[4] = (0.43, 0.28)
+    return points
+
+
+def fist():
+    points = palm()
+    for pip, tip in ((6, 8), (10, 12), (14, 16), (18, 20)):
+        points[tip] = (points[pip][0], 0.70)
+    return points
+
+
+def valid_events(events):
+    return [event.gesture for event in events if event.gesture is not GestureType.NONE]
+
+
+class DetectorTests(unittest.TestCase):
+    def setUp(self):
+        self.detector = module.LandmarkGestureDetector()
+
+    def feed(self, points, start=0, count=12, step=0.05, hand="Right"):
+        return [
+            self.detector.detect(points, now=start + i * step, handedness=hand)
+            for i in range(count)
+        ]
+
+    def test_open_palm_emits_once_while_held(self):
+        events = self.feed(palm(), count=100)
+        self.assertEqual(valid_events(events), [GestureType.OPEN_PALM])
+        self.assertTrue(all(0 <= e.confidence <= 1 for e in events))
+        self.assertTrue(all(e.handedness == "Right" for e in events))
+
+    def test_pinch_emits_once_while_held(self):
+        self.assertEqual(
+            valid_events(self.feed(pinch(), count=100)), [GestureType.PINCH]
+        )
+
+    def test_release_rearms_open_palm(self):
+        events = self.feed(palm())
+        events += self.feed(fist(), start=0.60)
+        events += self.feed(palm(), start=1.20)
+        self.assertEqual(valid_events(events), [GestureType.OPEN_PALM] * 2)
+
+    def test_release_rearms_pinch(self):
+        events = self.feed(pinch())
+        events += self.feed(fist(), start=0.60)
+        events += self.feed(pinch(), start=1.20)
+        self.assertEqual(valid_events(events), [GestureType.PINCH] * 2)
+
+    def test_single_frame_loss_does_not_retrigger(self):
+        events = self.feed(palm())
+        events.append(self.detector.detect(None, now=0.60))
+        events += self.feed(palm(), start=0.65, count=30)
+        self.assertEqual(valid_events(events), [GestureType.OPEN_PALM])
+
+    def test_brief_pose_does_not_trigger(self):
+        self.assertEqual(valid_events(self.feed(palm(), count=3)), [])
+
+    def test_no_hand_and_closed_hand(self):
+        self.assertEqual(valid_events(self.feed(None)), [])
+        self.assertEqual(valid_events(self.feed(fist(), start=1)), [])
+
+    def test_swipe_directions(self):
+        for direction, expected in (
+            (1, GestureType.SWIPE_RIGHT),
+            (-1, GestureType.SWIPE_LEFT),
+        ):
+            with self.subTest(direction=direction):
+                detector = module.LandmarkGestureDetector()
+                events = [
+                    detector.detect(palm(dx=direction * i * 0.05), now=i * 0.05)
+                    for i in range(7)
+                ]
+                self.assertEqual(valid_events(events), [expected])
+
+    def test_swipe_does_not_trigger_open_palm_at_end(self):
+        events = [
+            self.detector.detect(palm(dx=i * 0.05), now=i * 0.05, handedness="Right")
+            for i in range(6)
+        ]
+        events += self.feed(palm(dx=0.25), start=0.30, count=40)
+        self.assertEqual(valid_events(events), [GestureType.SWIPE_RIGHT])
+
+    def test_vertical_and_diagonal_motion_do_not_swipe(self):
+        for x_step in (0, 0.04):
+            detector = module.LandmarkGestureDetector()
+            events = [
+                detector.detect(palm(dx=i * x_step, dy=i * 0.06), now=i * 0.05)
+                for i in range(6)
+            ]
+            self.assertEqual(valid_events(events), [])
+
+    def test_small_jitter_does_not_swipe(self):
+        events = [
+            self.detector.detect(palm(dx=0.01 * (-1) ** i), now=i * 0.05)
+            for i in range(30)
+        ]
+        self.assertEqual(valid_events(events), [GestureType.OPEN_PALM])
+
+    def test_tracking_jump_does_not_swipe(self):
+        events = [
+            self.detector.detect(palm(dx=dx), now=i * 0.05)
+            for i, dx in enumerate((0, 0.02, 0.50, 0.51))
+        ]
+        self.assertEqual(valid_events(events), [])
+
+    def test_hand_switch_and_tracking_loss_do_not_bridge_swipe(self):
+        for middle in (None, "Left"):
+            detector = module.LandmarkGestureDetector()
+            detector.detect(palm(), now=0, handedness="Right")
+            detector.detect(palm(dx=0.08), now=0.05, handedness="Right")
+            detector.detect(
+                None if middle is None else palm(dx=0.14), now=0.10, handedness=middle
+            )
+            event = detector.detect(palm(dx=0.25), now=0.15, handedness="Right")
+            self.assertIs(event.gesture, GestureType.NONE)
+
+    def test_long_frame_gap_does_not_count_as_hold(self):
+        self.detector.detect(palm(), now=0)
+        self.assertIs(self.detector.detect(palm(), now=10).gesture, GestureType.NONE)
+
+    def test_rotated_scaled_and_mirrored_open_hands(self):
+        for angle, scale in ((0, 0.5), (math.pi / 3, 1), (math.pi, 0.8)):
+            for mirror in (1, -1):
+                points = [
+                    (
+                        scale * (mirror * x * math.cos(angle) - y * math.sin(angle)),
+                        scale * (mirror * x * math.sin(angle) + y * math.cos(angle)),
+                    )
+                    for x, y in palm()
+                ]
+                self.detector = module.LandmarkGestureDetector()
+                self.assertEqual(
+                    valid_events(self.feed(points)), [GestureType.OPEN_PALM]
+                )
+
+    def test_degenerate_missing_and_nonfinite_landmarks(self):
+        for points in ([], [(0, 0)] * 21, [(math.nan, 0)] * 21, [(0, math.inf)] * 21):
+            self.detector = module.LandmarkGestureDetector()
+            self.assertEqual(valid_events(self.feed(points)), [])
+
+    def test_timestamps_unique_even_if_wall_clock_stops(self):
+        with patch.object(module, "datetime") as date:
+            date.now.return_value = datetime(2026, 12, 9, tzinfo=timezone.utc)
+            events = self.feed(None)
+        stamps = [datetime.fromisoformat(e.timestamp) for e in events]
+        self.assertEqual(len(set(stamps)), len(events))
+        self.assertEqual(stamps, sorted(stamps))
+        self.assertTrue(all(s.utcoffset().total_seconds() == 0 for s in stamps))
+
+    def test_invalid_times_and_config(self):
+        self.detector.detect(None, now=1)
+        for now in (0, math.inf, math.nan):
+            with self.assertRaises(ValueError):
+                self.detector.detect(None, now=now)
+        for value in (0, -1, math.inf, math.nan):
+            with self.assertRaises(ValueError):
+                module.GestureConfig(hold_seconds=value)
+
+    def test_existing_service_receives_each_command_once(self):
+        player = DemoPlayer()
+        player.execute = MagicMock(wraps=player.execute)
+        service = GestureMusicService(MagicMock(), player, MagicMock())
+        with contextlib.redirect_stdout(io.StringIO()):
+            events = self.feed(palm())
+            events += self.feed(fist(), start=0.60)
+            events += self.feed(palm(), start=1.20)
+            events += self.feed(fist(), start=1.80)
+            events += self.feed(pinch(), start=2.40)
+            events += self.feed(fist(), start=3.00)
+            events += [
+                self.detector.detect(palm(dx=-i * 0.05), now=3.60 + i * 0.05)
+                for i in range(6)
+            ]
+            events += self.feed(fist(), start=3.90)
+            events += [
+                self.detector.detect(palm(dx=i * 0.05), now=4.50 + i * 0.05)
+                for i in range(6)
+            ]
+            for event in events:
+                service.process_event(event)
+        commands = [call.args[0].command for call in player.execute.call_args_list]
+        self.assertEqual(
+            commands,
+            [
+                MusicCommand.PLAY,
+                MusicCommand.PAUSE,
+                MusicCommand.TOGGLE_MUTE,
+                MusicCommand.PREVIOUS,
+                MusicCommand.NEXT,
+            ],
+        )
+
+
+class AdapterTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.model = Path(directory.name) / "模型.task"
+        self.model.write_bytes(b"fake model")
+        self.cv = MagicMock()
+        self.mp = MagicMock()
+        self.camera = self.cv.VideoCapture.return_value
+        self.frame = SimpleNamespace(size=640 * 480 * 3, shape=(480, 640, 3))
+        self.camera.read.return_value = (True, self.frame)
+        self.cv.flip.return_value = self.frame
+        self.landmarker = (
+            self.mp.tasks.vision.HandLandmarker.create_from_options.return_value
+        )
+        self.landmarker.detect_for_video.return_value = SimpleNamespace(
+            hand_landmarks=[], handedness=[]
+        )
+        imports = patch.object(
+            module.importlib,
+            "import_module",
+            side_effect={"cv2": self.cv, "mediapipe": self.mp}.__getitem__,
+        )
+        imports.start()
+        self.addCleanup(imports.stop)
+        self.recognizer = module.MediaPipeGestureRecognizer(model_path=self.model)
+        self.addCleanup(self.recognizer.stop)
+
+    def test_start_stop_are_idempotent_and_restart_works(self):
+        self.recognizer.start()
+        self.recognizer.start()
+        self.cv.VideoCapture.assert_called_once_with(0)
+        self.mp.tasks.BaseOptions.assert_called_once_with(
+            model_asset_buffer=b"fake model"
+        )
+        self.recognizer.stop()
+        self.recognizer.stop()
+        self.camera.release.assert_called_once()
+        self.landmarker.close.assert_called_once()
+        self.recognizer.start()
+        self.assertEqual(self.cv.VideoCapture.call_count, 2)
+
+    def test_read_before_start_is_clear_error(self):
+        with self.assertRaisesRegex(RuntimeError, "start"):
+            self.recognizer.read_event()
+
+    def test_missing_model_does_not_open_camera(self):
+        self.model.unlink()
+        with self.assertRaisesRegex(FileNotFoundError, "download-model"):
+            self.recognizer.start()
+        self.cv.VideoCapture.assert_not_called()
+
+    def test_missing_dependencies_have_install_hint(self):
+        with (
+            patch.object(module.importlib, "import_module", side_effect=ImportError),
+            self.assertRaisesRegex(RuntimeError, "vision"),
+        ):
+            self.recognizer.start()
+
+    def test_camera_open_failure_cleans_resources(self):
+        self.camera.isOpened.return_value = False
+        with self.assertRaisesRegex(RuntimeError, "Cannot open camera"):
+            self.recognizer.start()
+        self.camera.release.assert_called_once()
+        self.landmarker.close.assert_called_once()
+
+    def test_model_failure_does_not_open_camera(self):
+        self.mp.tasks.vision.HandLandmarker.create_from_options.side_effect = (
+            ValueError("bad model")
+        )
+        with self.assertRaisesRegex(ValueError, "bad model"):
+            self.recognizer.start()
+        self.cv.VideoCapture.assert_not_called()
+
+    def test_read_failure_closes_camera_and_model(self):
+        self.recognizer.start()
+        self.camera.read.return_value = (False, None)
+        with self.assertRaisesRegex(RuntimeError, "frame unavailable"):
+            self.recognizer.read_event()
+        self.camera.release.assert_called_once()
+        self.landmarker.close.assert_called_once()
+
+    def test_inference_failure_closes_camera_and_model(self):
+        self.recognizer.start()
+        self.landmarker.detect_for_video.side_effect = RuntimeError("inference failed")
+        with self.assertRaisesRegex(RuntimeError, "inference failed"):
+            self.recognizer.read_event()
+        self.camera.release.assert_called_once()
+        self.landmarker.close.assert_called_once()
+
+    def test_no_hand_returns_none_and_video_times_increase(self):
+        self.recognizer.start()
+        with patch.object(module.time, "monotonic", return_value=5):
+            events = [self.recognizer.read_event() for _ in range(3)]
+        self.assertEqual(valid_events(events), [])
+        self.assertEqual(
+            [c.args[1] for c in self.landmarker.detect_for_video.call_args_list],
+            [5000, 5001, 5002],
+        )
+        self.cv.flip.assert_called_with(self.frame, 1)
+
+    def test_landmarks_aspect_ratio_and_handedness_passed_to_detector(self):
+        self.recognizer.mirror = False
+        self.recognizer.start()
+        points = [SimpleNamespace(x=x, y=y) for x, y in palm()]
+        self.landmarker.detect_for_video.return_value = SimpleNamespace(
+            hand_landmarks=[points],
+            handedness=[[SimpleNamespace(category_name="Left", score=0.99)]],
+        )
+        self.recognizer._detector = MagicMock()
+        self.recognizer.read_event()
+        call = self.recognizer._detector.detect.call_args
+        self.assertEqual(call.args[0][0], (0.5, 0.8 * 480 / 640))
+        self.assertEqual(call.kwargs["handedness"], "Left")
+        self.cv.flip.assert_not_called()
+
+    def test_stop_closes_model_even_if_camera_release_raises(self):
+        self.recognizer.start()
+        self.camera.release.side_effect = RuntimeError("release failed")
+        with self.assertRaisesRegex(RuntimeError, "release failed"):
+            self.recognizer.stop()
+        self.landmarker.close.assert_called_once()
+
+
+class ModelDownloadTests(unittest.TestCase):
+    def test_verified_download_is_saved(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "models" / "model.task"
+            data = b"example model"
+            with (
+                patch.object(
+                    module.urllib.request, "urlopen", return_value=io.BytesIO(data)
+                ),
+                patch.object(module, "MODEL_SHA256", hashlib.sha256(data).hexdigest()),
+            ):
+                module.download_model(path)
+            self.assertEqual(path.read_bytes(), data)
+            self.assertEqual(list(path.parent.iterdir()), [path])
+
+    def test_invalid_download_keeps_existing_model_and_removes_temporary_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "model.task"
+            path.write_bytes(b"existing model")
+            with (
+                patch.object(
+                    module.urllib.request,
+                    "urlopen",
+                    return_value=io.BytesIO(b"truncated"),
+                ),
+                self.assertRaisesRegex(RuntimeError, "checksum"),
+            ):
+                module.download_model(path)
+            self.assertEqual(path.read_bytes(), b"existing model")
+            self.assertEqual(list(path.parent.iterdir()), [path])
+
+
+if __name__ == "__main__":
+    unittest.main()
