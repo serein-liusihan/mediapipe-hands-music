@@ -103,4 +103,4 @@ logger = CsvTestLogger("data/test_records.csv")
 4. 每个模块必须实现对应协议，并至少提供一组单元测试。
 5. 不要提交 API 密钥、个人隐私数据或大体积音乐文件。
 
-详见 [贡献指南](CONTRIBUTING.md)。
+详见 [贡献指南](CONTRIBUTING.md)。新成员请先阅读 [队友上手指南](docs/TEAMMATE_GUIDE.md)。
