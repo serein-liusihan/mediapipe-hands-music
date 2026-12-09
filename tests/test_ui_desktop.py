@@ -1,11 +1,17 @@
 import unittest
 
+try:
+    import numpy as np
+except ImportError:
+    np = None
+
 from mediapipe_hands_music.models import GestureType, MusicCommand, PlayerStatus, UISnapshot
 from mediapipe_hands_music.ui_desktop import (
     DesktopUI,
     command_label,
     format_confidence,
     format_volume,
+    frame_to_ppm,
     gesture_label,
 )
 
@@ -39,6 +45,21 @@ class UiHelperTests(unittest.TestCase):
         ui.render(snapshot)
         self.assertFalse(ui.is_running())
         self.assertEqual(ui._last_snapshot, snapshot)
+
+    @unittest.skipUnless(np is not None, "需要 numpy 验证画面转换")
+    def test_bgr_frame_is_converted_to_rgb_ppm(self):
+        frame = np.zeros((2, 2, 3), dtype=np.uint8)
+        frame[:, :, 2] = 255  # OpenCV BGR red
+        ppm = frame_to_ppm(frame, max_width=2, max_height=2)
+        parts = ppm.split(b"\n", 3)
+        self.assertEqual(parts[:3], [b"P6", b"2 2", b"255"])
+        self.assertEqual(parts[3][:3], bytes([255, 0, 0]))
+
+    @unittest.skipUnless(np is not None, "需要 numpy 验证画面缩放")
+    def test_large_frame_is_resized_for_the_camera_area(self):
+        frame = np.zeros((100, 200, 3), dtype=np.uint8)
+        ppm = frame_to_ppm(frame, max_width=80, max_height=40)
+        self.assertTrue(ppm.startswith(b"P6\n80 40\n255\n"))
 
 
 if __name__ == "__main__":
