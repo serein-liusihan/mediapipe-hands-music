@@ -1,0 +1,17 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.env
+.idea/
+.vscode/
+.DS_Store
+build/
+dist/
+.coverage
+htmlcov/
+data/*.csv
+!data/test_records.csv
+assets/music/*
+!assets/music/.gitkeep
