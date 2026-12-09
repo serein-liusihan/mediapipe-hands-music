@@ -1,9 +1,16 @@
 """Validate scoring with synthetic events; these are not human trial results."""
 
+import io
 import json
 import unittest
+from unittest.mock import patch
 
-from manual_gesture_check import collect_trial, summarize, wait_for_clear
+from manual_gesture_check import (
+    TrialRecognizer,
+    collect_trial,
+    summarize,
+    wait_for_clear,
+)
 
 from mediapipe_hands_music.models import GestureEvent, GestureType
 
@@ -33,6 +40,22 @@ def event(gesture, confidence=0.9):
 
 
 class ManualScoringTests(unittest.TestCase):
+    def test_diagnostic_trace_preserves_event_and_records_trial_phase(self):
+        recognizer = TrialRecognizer()
+        recognizer.trace = io.StringIO()
+        recognizer.phase = "swipe_left:1:observe"
+        recognizer._detector.detect(None, now=1)
+        expected = event(GestureType.NONE)
+        with patch(
+            "manual_gesture_check.MediaPipeGestureRecognizer.read_event",
+            return_value=expected,
+        ):
+            self.assertIs(recognizer.read_event(), expected)
+        row = json.loads(recognizer.trace.getvalue())
+        self.assertEqual(row["phase"], "swipe_left:1:observe")
+        self.assertEqual(row["reset"], "no_valid_hand")
+        self.assertEqual(row["timestamp"], expected.timestamp)
+
     def run_trial(self, events):
         clock = Clock()
         return collect_trial(

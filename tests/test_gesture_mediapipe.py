@@ -128,6 +128,92 @@ class DetectorTests(unittest.TestCase):
         events += self.feed(palm(dx=0.25), start=0.30, count=40)
         self.assertEqual(valid_events(events), [GestureType.SWIPE_RIGHT])
 
+    def test_swipe_with_relaxed_thumb_and_one_bent_finger(self):
+        # Waving need not satisfy the stricter five-finger playback pose.
+        for direction, expected in (
+            (-1, GestureType.SWIPE_LEFT),
+            (1, GestureType.SWIPE_RIGHT),
+        ):
+            with self.subTest(direction=direction):
+                detector = module.LandmarkGestureDetector()
+                events = []
+                for i in range(7):
+                    points = palm()
+                    points[4] = (0.46, 0.64)
+                    points[20] = (0.64, 0.70)
+                    points = [(x + direction * i * 0.025, y) for x, y in points]
+                    events.append(detector.detect(points, now=i * 0.08))
+                self.assertEqual(valid_events(events), [expected])
+
+    def test_moderate_swipe_in_both_directions(self):
+        for direction, expected in (
+            (-1, GestureType.SWIPE_LEFT),
+            (1, GestureType.SWIPE_RIGHT),
+        ):
+            detector = module.LandmarkGestureDetector()
+            events = [
+                detector.detect(palm(dx=direction * i * 0.025), now=i * 0.08)
+                for i in range(7)
+            ]
+            self.assertEqual(valid_events(events), [expected])
+
+    def test_relaxed_stationary_hand_does_not_trigger_playback(self):
+        points = palm()
+        points[4] = (0.46, 0.64)
+        points[20] = (0.64, 0.70)
+        self.assertEqual(valid_events(self.feed(points, count=100)), [])
+
+    def test_moving_fist_or_pinch_does_not_swipe(self):
+        for shape in (fist, pinch):
+            detector = module.LandmarkGestureDetector()
+            events = [
+                detector.detect([(x + i * 0.04, y) for x, y in shape()], now=i * 0.05)
+                for i in range(7)
+            ]
+            self.assertEqual(valid_events(events), [])
+
+    def test_resting_before_swipe_does_not_dilute_motion_speed(self):
+        events = self.feed(palm(), count=30)
+        events += [
+            self.detector.detect(
+                palm(dx=i * 0.025), now=1.5 + i * 0.08, handedness="Right"
+            )
+            for i in range(7)
+        ]
+        self.assertEqual(
+            valid_events(events), [GestureType.OPEN_PALM, GestureType.SWIPE_RIGHT]
+        )
+
+    def test_slow_drift_is_not_a_swipe(self):
+        events = [
+            self.detector.detect(palm(dx=i * 0.008), now=i * 0.1) for i in range(40)
+        ]
+        self.assertFalse(
+            any(
+                e.gesture in (GestureType.SWIPE_LEFT, GestureType.SWIPE_RIGHT)
+                for e in events
+            )
+        )
+
+    def test_relaxed_pose_after_swipe_does_not_rearm_playback(self):
+        events = [
+            self.detector.detect(palm(dx=i * 0.025), now=i * 0.08, handedness="Right")
+            for i in range(7)
+        ]
+        relaxed = palm()
+        relaxed[4] = (0.46, 0.64)
+        relaxed = [(x + 0.15, y) for x, y in relaxed]
+        events += self.feed(relaxed, start=0.55, count=20)
+        events += self.feed(palm(dx=0.15), start=1.55, count=20)
+        self.assertEqual(valid_events(events), [GestureType.SWIPE_RIGHT])
+
+    def test_diagnostics_identify_no_hand_and_insufficient_motion(self):
+        self.detector.detect(None, now=0)
+        self.assertEqual(self.detector.diagnostics["reset"], "no_valid_hand")
+        self.feed(palm(), start=0.1, count=4)
+        self.assertEqual(self.detector.diagnostics["motion"], "too_small")
+        self.assertEqual(self.detector.diagnostics["dx"], 0.0)
+
     def test_vertical_and_diagonal_motion_do_not_swipe(self):
         for x_step in (0, 0.04):
             detector = module.LandmarkGestureDetector()

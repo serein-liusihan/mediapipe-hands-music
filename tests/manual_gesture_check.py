@@ -20,6 +20,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import TextIO
 
 from mediapipe_hands_music.gesture_mediapipe import MediaPipeGestureRecognizer
 from mediapipe_hands_music.interfaces import GestureRecognizer
@@ -33,8 +34,8 @@ GESTURES = (
 )
 INSTRUCTIONS = {
     GestureType.OPEN_PALM: "五指张开，保持约半秒，随后收回手",
-    GestureType.SWIPE_LEFT: "张开手向自己的左侧快速水平挥动，不要先停留张开",
-    GestureType.SWIPE_RIGHT: "张开手向自己的右侧快速水平挥动，不要先停留张开",
+    GestureType.SWIPE_LEFT: "手掌朝镜头、自然张开，向自己的左侧水平移动约一个掌宽后收手，不要来回摆动",
+    GestureType.SWIPE_RIGHT: "手掌朝镜头、自然张开，向自己的右侧水平移动约一个掌宽后收手，不要来回摆动",
     GestureType.PINCH: "拇指与食指捏合，保持约半秒，随后收回手",
 }
 COMPLETE_OUTCOMES = {
@@ -44,6 +45,26 @@ COMPLETE_OUTCOMES = {
     "extra_events",
     "low_confidence",
 }
+
+
+class TrialRecognizer(MediaPipeGestureRecognizer):
+    """Optional local per-frame diagnostics for explaining missed swipes."""
+
+    trace: TextIO | None = None
+    phase: str = "startup"
+
+    def read_event(self) -> GestureEvent:
+        event = super().read_event()
+        if self.trace is not None:
+            self.trace.write(
+                json.dumps(
+                    self.diagnostics
+                    | {"timestamp": event.timestamp, "phase": self.phase},
+                    ensure_ascii=False,
+                )
+                + "\n"
+            )
+        return event
 
 
 @dataclass(frozen=True)
@@ -174,7 +195,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--camera", type=int, default=0)
     parser.add_argument("--notes", default="", help="光照、距离、角度等实验条件")
     parser.add_argument(
-        "--gesture", choices=[g.value for g in GESTURES], help="仅测试指定手势"
+        "--gesture",
+        choices=[g.value for g in GESTURES] + ["swipes"],
+        help="仅测试指定手势；swipes 只测试左右挥动",
+    )
+    parser.add_argument(
+        "--diagnostics",
+        action="store_true",
+        help="保存逐帧判定原因与位移，不保存图像或关键点",
     )
     args = parser.parse_args(argv)
     if not args.tester.strip():
@@ -191,9 +219,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S_%fZ")
     csv_path = args.output_dir / f"gesture_trials_{stamp}.csv"
     summary_path = args.output_dir / f"gesture_summary_{stamp}.json"
-    recognizer = MediaPipeGestureRecognizer(args.camera)
+    trace_path = args.output_dir / f"gesture_trace_{stamp}.jsonl"
+    recognizer = TrialRecognizer(args.camera)
     results: list[TrialResult] = []
-    gestures = (GestureType(args.gesture),) if args.gesture else GESTURES
+    gestures = (
+        (GestureType.SWIPE_LEFT, GestureType.SWIPE_RIGHT)
+        if args.gesture == "swipes"
+        else (GestureType(args.gesture),)
+        if args.gesture
+        else GESTURES
+    )
     planned_trials = len(gestures) * args.trials
     session_error = ""
     exit_code = 0
@@ -203,6 +238,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         flush=True,
     )
     try:
+        if args.diagnostics:
+            recognizer.trace = trace_path.open("x", encoding="utf-8")
         with csv_path.open("x", newline="", encoding="utf-8-sig") as stream:
             writer = csv.DictWriter(
                 stream,
@@ -216,6 +253,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 print(f"\n下一组：{gesture.value}，{INSTRUCTIONS[gesture]}", flush=True)
                 input("阅读动作要求后按 Enter 开始这一组：")
                 for index in range(1, args.trials + 1):
+                    recognizer.phase = f"{gesture.value}:{index}:prepare"
                     print(
                         f"\n[{gesture.value} {index}/{args.trials}] 准备：请将手移出画面……",
                         flush=True,
@@ -228,6 +266,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                         f">>> 现在做动作：{INSTRUCTIONS[gesture]}（观察 {args.seconds:g} 秒）",
                         flush=True,
                     )
+                    recognizer.phase = f"{gesture.value}:{index}:observe"
                     result = collect_trial(
                         recognizer, gesture, len(results) + 1, args.seconds
                     )
@@ -236,6 +275,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                         asdict(result) | {"tester": args.tester, "notes": args.notes}
                     )
                     stream.flush()
+                    if recognizer.trace is not None:
+                        recognizer.trace.flush()
                     print(
                         f"结果：{result.outcome}，识别={result.recognized_gesture}，事件数={result.event_count}",
                         flush=True,
@@ -253,6 +294,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         try:
             recognizer.stop()
         finally:
+            if recognizer.trace is not None:
+                recognizer.trace.close()
             completed = sum(row.outcome in COMPLETE_OUTCOMES for row in results)
             summary = {
                 "tester": args.tester,
@@ -262,6 +305,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "session_complete": completed == planned_trials and not session_error,
                 "session_error": session_error,
                 "csv": str(csv_path),
+                "trace": str(trace_path) if args.diagnostics else None,
+                "detector_config": asdict(recognizer.config),
+                "observation_seconds": args.seconds,
                 "metric": "一次观察窗口中恰好输出一次正确且置信度至少 0.6 的手势才算通过",
                 "timing_note": "cue_to_first_event_ms 包括人的反应时间，不是系统命令响应时间",
                 "gestures": summarize(results),

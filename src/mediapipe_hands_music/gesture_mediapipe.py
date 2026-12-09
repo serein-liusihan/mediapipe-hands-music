@@ -15,8 +15,9 @@ is stored under sys.prefix/share (normally .venv/share), outside tracked code.
 An explicit model_path can be supplied when integrating with another runtime.
 
 Controls: hold five fingers open briefly; relax the hand before repeating.
-Swipe an open hand horizontally in under half a second. Left/right use the
-mirrored camera view by default. Pinch thumb and index, release to repeat.
+Swipe a relaxed open hand horizontally in under three quarters of a second.
+Left/right use the mirrored camera view by default. Pinch thumb and index,
+release to repeat.
 Only one hand is tracked. Scores are geometric heuristics, NOT calibrated
 probabilities or MediaPipe handedness scores. Thresholds need real-user tuning.
 """
@@ -60,9 +61,9 @@ class GestureConfig:
     hold_seconds: float = 0.35
     release_seconds: float = 0.20
     cooldown_seconds: float = 0.65
-    swipe_window: float = 0.50
-    swipe_distance: float = 0.18
-    swipe_speed: float = 0.45
+    swipe_window: float = 0.75
+    swipe_distance: float = 0.12
+    swipe_speed: float = 0.25
     pinch_ratio: float = 0.32
     max_frame_gap: float = 0.25
 
@@ -109,6 +110,8 @@ class LandmarkGestureDetector:
         self._last_center: Point | None = None
         self._last_scale: float | None = None
         self._last_timestamp: datetime | None = None
+        # Local debugging only; does not change the shared GestureEvent contract.
+        self.diagnostics: dict[str, Any] = {}
 
     def _event(
         self, gesture: GestureType, score: float, hand: str | None
@@ -117,6 +120,7 @@ class LandmarkGestureDetector:
         if self._last_timestamp is not None and stamp <= self._last_timestamp:
             stamp = self._last_timestamp + timedelta(microseconds=1)
         self._last_timestamp = stamp
+        self.diagnostics["event"] = gesture.value
         return GestureEvent(
             gesture, score, stamp.isoformat(timespec="microseconds"), hand
         )
@@ -141,6 +145,21 @@ class LandmarkGestureDetector:
             return GestureType.OPEN_PALM, 0.65 + 0.35 * (min(angles) - 150) / 30
         return GestureType.NONE, 0.0
 
+    @staticmethod
+    def _wave_hand(points: Sequence[Point]) -> bool:
+        """Allow a relaxed thumb and one bent finger while moving.
+
+        The static playback pose remains stricter. A fist is never eligible;
+        the caller excludes pinches before considering motion.
+        """
+        extended = sum(
+            _angle(points[mcp], points[pip], points[tip]) >= 135
+            and _distance(points[tip], points[0])
+            > 1.08 * _distance(points[pip], points[0])
+            for mcp, pip, tip in ((5, 6, 8), (9, 10, 12), (13, 14, 16), (17, 18, 20))
+        )
+        return extended >= 3
+
     def _clear_motion(self) -> None:
         self._history.clear()
         self._candidate = GestureType.NONE
@@ -158,22 +177,42 @@ class LandmarkGestureDetector:
 
     def _swipe(self) -> GestureType:
         if len(self._history) < 3:
+            self.diagnostics["motion"] = "need_more_frames"
             return GestureType.NONE
-        first, last = self._history[0], self._history[-1]
-        duration = last[0] - first[0]
-        dx, dy = last[1] - first[1], last[2] - first[2]
-        path = sum(
-            abs(b[1] - a[1]) for a, b in zip(self._history, list(self._history)[1:])
-        )
-        if (
-            duration < 0.10
-            or abs(dx) < self.config.swipe_distance
-            or abs(dx) / duration < self.config.swipe_speed
-            or abs(dy) > abs(dx) * 0.60
-            or abs(dx) < path * 0.80
-        ):
-            return GestureType.NONE
-        return GestureType.SWIPE_RIGHT if dx > 0 else GestureType.SWIPE_LEFT
+        history = list(self._history)
+        last = history[-1]
+        # Try recent suffixes too: resting before a swipe must not dilute speed.
+        path = 0.0
+        for index in range(len(history) - 2, -1, -1):
+            first = history[index]
+            path += abs(history[index + 1][1] - first[1])
+            if len(history) - index < 3:
+                continue
+            duration = last[0] - first[0]
+            dx, dy = last[1] - first[1], last[2] - first[2]
+            speed = abs(dx) / duration if duration > 0 else 0.0
+            if duration < 0.10:
+                reason = "too_short"
+            elif abs(dx) < self.config.swipe_distance:
+                reason = "too_small"
+            elif speed < self.config.swipe_speed:
+                reason = "too_slow"
+            elif abs(dy) > abs(dx) * 0.60:
+                reason = "not_horizontal"
+            elif abs(dx) < path * 0.80:
+                reason = "reversed_direction"
+            else:
+                reason = "swipe"
+            self.diagnostics.update(
+                motion=reason,
+                dx=round(dx, 4),
+                dy=round(dy, 4),
+                duration=round(duration, 4),
+                speed=round(speed, 4),
+            )
+            if reason == "swipe":
+                return GestureType.SWIPE_RIGHT if dx > 0 else GestureType.SWIPE_LEFT
+        return GestureType.NONE
 
     def detect(
         self,
@@ -182,6 +221,7 @@ class LandmarkGestureDetector:
         now: float,
         handedness: str | None = None,
     ) -> GestureEvent:
+        self.diagnostics = {"time": now, "hand": handedness, "reset": ""}
         if not math.isfinite(now) or (
             self._last_frame is not None and now < self._last_frame
         ):
@@ -192,6 +232,7 @@ class LandmarkGestureDetector:
             or handedness != self._last_hand
         ):
             self._clear_motion()
+            self.diagnostics["reset"] = "frame_gap_or_hand_changed"
         self._last_frame, self._last_hand = now, handedness
         valid = (
             landmarks is not None
@@ -207,6 +248,7 @@ class LandmarkGestureDetector:
             else 0.0
         )
         if not valid or scale < 0.02:
+            self.diagnostics["reset"] = "no_valid_hand"
             self._clear_motion()
             self._release(GestureType.NONE, now)
             return self._event(GestureType.NONE, 0.0, None)
@@ -219,6 +261,7 @@ class LandmarkGestureDetector:
             or not 0.60 <= scale / self._last_scale <= 1.65
         ):
             self._clear_motion()
+            self.diagnostics["reset"] = "tracking_jump"
         self._last_center, self._last_scale = center, scale
         pinch = _distance(landmarks[4], landmarks[8]) / scale
         if pinch <= self.config.pinch_ratio:
@@ -226,10 +269,24 @@ class LandmarkGestureDetector:
             score = 0.65 + 0.35 * (1 - pinch / self.config.pinch_ratio)
         else:
             pose, score = self._pose(landmarks, scale)
-        self._release(pose, now)
+        wave_hand = pose is not GestureType.PINCH and self._wave_hand(landmarks)
+        self.diagnostics.update(
+            pose=pose.value,
+            wave_hand=wave_hand,
+            cooldown_remaining=round(
+                max(0.0, self.config.cooldown_seconds - (now - self._last_emit)), 4
+            ),
+        )
+        # Keep playback latched after a swipe even if the thumb relaxes.
+        release_pose = (
+            GestureType.OPEN_PALM
+            if wave_hand and self._latched is GestureType.OPEN_PALM
+            else pose
+        )
+        self._release(release_pose, now)
 
         # Swipes take precedence over static open palms. Pinches never swipe.
-        if pose is GestureType.OPEN_PALM:
+        if wave_hand:
             self._history.append((now, *center))
             while (
                 self._history and now - self._history[0][0] > self.config.swipe_window
@@ -244,7 +301,7 @@ class LandmarkGestureDetector:
                 self._latched = GestureType.OPEN_PALM
                 self._history.clear()
                 self._candidate = GestureType.NONE
-                return self._event(swipe, min(1.0, score), handedness)
+                return self._event(swipe, 0.8, handedness)
             if len(self._history) > 1:
                 motion = max(p[1] for p in self._history) - min(
                     p[1] for p in self._history
@@ -252,11 +309,12 @@ class LandmarkGestureDetector:
                 vertical = max(p[2] for p in self._history) - min(
                     p[2] for p in self._history
                 )
-                if max(motion, vertical) > 0.06:
+                if max(motion, vertical) > 0.04:
                     self._candidate = GestureType.NONE
                     return self._event(GestureType.NONE, 0.0, handedness)
         else:
             self._history.clear()
+            self.diagnostics["motion"] = "hand_pose_not_eligible"
 
         if pose is not self._candidate:
             self._candidate, self._candidate_since = pose, now
@@ -302,6 +360,11 @@ class MediaPipeGestureRecognizer:
         self._mp: Any = None
         self._last_video_ms = -1
         self._detector = LandmarkGestureDetector(self.config)
+
+    @property
+    def diagnostics(self) -> dict[str, Any]:
+        """Copy of the latest local detector trace, without images/landmarks."""
+        return dict(self._detector.diagnostics)
 
     def start(self) -> None:
         if self._camera is not None:
