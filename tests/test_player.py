@@ -1,5 +1,6 @@
 import os
 import tempfile
+import time
 import unittest
 import wave
 
@@ -45,7 +46,6 @@ class TestLocalPlayer(unittest.TestCase):
         self.addCleanup(self.player.stop)
         self.player.start()
 
-        # 某些环境（CI、无头服务器）没有声卡，针对需要真实播放的用例单独 skip
         self._has_audio = bool(pygame.mixer.get_init())
 
     def _require_audio(self):
@@ -123,7 +123,6 @@ class TestLocalPlayer(unittest.TestCase):
         self.assertEqual(status.track_name, "01_test.wav")
 
     def test_empty_folder(self):
-        # 该用例不依赖真实声卡，只验证无歌可播时的错误处理
         fake_player = LocalMusicPlayer(music_dir="fake_folder_123")
         self.addCleanup(fake_player.stop)
         fake_player.start()
@@ -134,6 +133,61 @@ class TestLocalPlayer(unittest.TestCase):
         )
         self.assertFalse(status.success)
         self.assertIn("没有可播放的歌曲", status.error)
+
+    def test_next_prev_on_empty_playlist(self):
+        # 新增测试：空歌单切歌返回失败
+        fake_player = LocalMusicPlayer(music_dir="fake_folder_123")
+        self.addCleanup(fake_player.stop)
+        fake_player.start()
+
+        event = GestureEvent()
+        status_next = fake_player.execute(
+            PlayerCommand(command=MusicCommand.NEXT, source_event=event)
+        )
+        self.assertFalse(status_next.success)
+        self.assertIn("播放列表为空", status_next.error)
+
+        status_prev = fake_player.execute(
+            PlayerCommand(command=MusicCommand.PREVIOUS, source_event=event)
+        )
+        self.assertFalse(status_prev.success)
+        self.assertIn("播放列表为空", status_prev.error)
+
+    def test_startup_error_survives_command(self):
+        # 隐患修复：start() 阶段的错误不应被 execute() 开头的清空逻辑抹掉。
+        # TOGGLE_MUTE 在 mixer 已初始化时可正常执行（无命令级错误），
+        # 此时仍应看到 start() 阶段记录的“未找到 music 文件夹”。
+        fake_player = LocalMusicPlayer(music_dir="fake_folder_123")
+        self.addCleanup(fake_player.stop)
+        fake_player.start()
+
+        event = GestureEvent()
+        status = fake_player.execute(
+            PlayerCommand(command=MusicCommand.TOGGLE_MUTE, source_event=event)
+        )
+        self.assertFalse(status.success)
+        self.assertIn("未找到 music 文件夹", status.error)
+
+    def test_song_ends_naturally(self):
+        # 新增测试：模拟歌曲自然结束状态同步（使用轮询避免死等）
+        self._require_audio()
+        event = GestureEvent()
+
+        self.player.execute(PlayerCommand(command=MusicCommand.PLAY, source_event=event))
+
+        # 启动宽限期内不应误判为已结束
+        self.assertTrue(self.player.get_status().is_playing)
+
+        # 轮询等待，最多等 2 秒，只要发现停了就跳出
+        max_wait = 2.0
+        start_time = time.time()
+        while time.time() - start_time < max_wait:
+            if not self.player.get_status().is_playing:
+                break
+            time.sleep(0.05)
+
+        status = self.player.get_status()
+        self.assertFalse(status.is_playing)
 
 
 if __name__ == "__main__":
