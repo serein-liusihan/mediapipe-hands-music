@@ -36,7 +36,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S_%fZ")
     trace_path = args.output_dir / f"practice_trace_{stamp}.jsonl"
     summary_path = args.output_dir / f"practice_summary_{stamp}.json"
-    recognizer = MediaPipeGestureRecognizer(args.camera, retain_debug_frame=True)
+    recognizer = MediaPipeGestureRecognizer(args.camera)
     cv = None
     window_open = False
     frames = tracked_frames = 0
@@ -75,7 +75,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 )
                 if frames % 30 == 0:
                     stream.flush()
-                frame = recognizer.debug_frame.copy()
+                frame = event.frame.copy()
                 # A fixed-width display keeps instructions readable on small cameras.
                 height, width = frame.shape[:2]
                 frame = cv.resize(frame, (960, max(240, round(height * 960 / width))))

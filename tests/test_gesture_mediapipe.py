@@ -3,6 +3,7 @@
 import contextlib
 import hashlib
 import io
+import json
 import math
 import tempfile
 import unittest
@@ -13,7 +14,7 @@ from unittest.mock import MagicMock, patch
 
 from mediapipe_hands_music import gesture_mediapipe as module
 from mediapipe_hands_music.demo import DemoPlayer
-from mediapipe_hands_music.models import GestureType, MusicCommand
+from mediapipe_hands_music.models import GestureEvent, GestureType, MusicCommand
 from mediapipe_hands_music.service import GestureMusicService
 
 
@@ -371,6 +372,7 @@ class AdapterTests(unittest.TestCase):
         self.mp = MagicMock()
         self.camera = self.cv.VideoCapture.return_value
         self.frame = SimpleNamespace(size=640 * 480 * 3, shape=(480, 640, 3))
+        self.frame.copy = lambda: SimpleNamespace(shape=(480, 640, 3), dtype="uint8")
         self.camera.read.return_value = (True, self.frame)
         self.cv.flip.return_value = self.frame
         self.landmarker = (
@@ -497,11 +499,103 @@ class AdapterTests(unittest.TestCase):
             handedness=[[SimpleNamespace(category_name="Left", score=0.99)]],
         )
         self.recognizer._detector = MagicMock()
+        self.recognizer._detector.detect.return_value = GestureEvent()
         self.recognizer.read_event()
         call = self.recognizer._detector.detect.call_args
         self.assertEqual(call.args[0][0], (0.5, 0.8 * 480 / 640))
         self.assertEqual(call.kwargs["handedness"], "Left")
         self.cv.flip.assert_not_called()
+
+    def test_no_hand_frames_keep_ui_live_without_sending_commands(self):
+        self.recognizer.start()
+        events = [self.recognizer.read_event() for _ in range(2)]
+        self.assertIsNot(events[0].frame, self.frame)
+        self.assertIsNot(events[0].frame, events[1].frame)
+        ui, player = MagicMock(), MagicMock()
+        service = GestureMusicService(self.recognizer, player, ui)
+        for event in events:
+            self.assertIs(event.gesture, GestureType.NONE)
+            service.process_event(event)
+            self.assertIs(ui.render.call_args.args[0].frame, event.frame)
+        self.assertEqual(ui.render.call_count, 2)
+        player.execute.assert_not_called()
+        self.cv.line.assert_not_called()
+        self.cv.circle.assert_not_called()
+
+    def test_skeleton_uses_image_pixels_and_is_drawn_after_inference(self):
+        self.recognizer.start()
+        points = [SimpleNamespace(x=x, y=y) for x, y in palm()]
+
+        def infer(*args):
+            self.cv.line.assert_not_called()
+            self.cv.circle.assert_not_called()
+            return SimpleNamespace(hand_landmarks=[points], handedness=[])
+
+        self.landmarker.detect_for_video.side_effect = infer
+        event = self.recognizer.read_event()
+        # First static observation is suppressed, but still has a skeleton.
+        self.assertIs(event.gesture, GestureType.NONE)
+        self.assertIsNot(event.frame, self.frame)
+        self.cv.cvtColor.assert_called_once_with(self.frame, self.cv.COLOR_BGR2RGB)
+        self.assertEqual(self.cv.line.call_count, 21)
+        self.assertEqual(self.cv.circle.call_count, 21)
+        self.cv.line.assert_any_call(
+            event.frame, (320, 384), (275, 350), (0, 220, 0), 2, self.cv.LINE_AA
+        )
+        self.cv.circle.assert_any_call(
+            event.frame, (320, 384), 3, (0, 0, 255), -1, self.cv.LINE_AA
+        )
+
+    def test_annotated_event_keeps_metadata_and_serializes_through_service(self):
+        self.recognizer.start()
+        self.landmarker.detect_for_video.return_value = SimpleNamespace(
+            hand_landmarks=[[SimpleNamespace(x=x, y=y) for x, y in palm()]],
+            handedness=[],
+        )
+        source = GestureEvent(GestureType.OPEN_PALM, 0.9, "unique", "Right")
+        self.recognizer._detector = MagicMock()
+        self.recognizer._detector.detect.return_value = source
+        event = self.recognizer.read_event()
+        self.assertEqual(
+            (event.gesture, event.confidence, event.timestamp, event.handedness),
+            (source.gesture, source.confidence, source.timestamp, source.handedness),
+        )
+        self.assertIsNone(source.frame)
+        ui, player = MagicMock(), DemoPlayer()
+        player.execute = MagicMock(wraps=player.execute)
+        with contextlib.redirect_stdout(io.StringIO()):
+            GestureMusicService(self.recognizer, player, ui).process_event(event)
+        snapshot = ui.render.call_args.args[0]
+        command = player.execute.call_args.args[0]
+        self.assertIs(snapshot.frame, event.frame)
+        for payload in (event.to_dict(), snapshot.to_dict(), command.to_dict()):
+            json.dumps(payload)
+        self.assertEqual(event.to_dict()["frame"]["shape"], [480, 640, 3])
+        self.assertEqual(event.to_dict()["frame"]["dtype"], "uint8")
+
+    def test_invalid_landmarks_are_not_drawn_outside_frame(self):
+        self.recognizer.start()
+        points = [SimpleNamespace(x=math.nan, y=0.5) for _ in range(21)]
+        points[0] = SimpleNamespace(x=1.0, y=1.0)
+        points[1] = SimpleNamespace(x=-0.1, y=0.5)
+        points[2] = SimpleNamespace(x=0.5, y=1.1)
+        annotated = self.recognizer._annotate_frame(self.frame, points)
+        self.cv.line.assert_not_called()
+        self.cv.circle.assert_called_once_with(
+            annotated, (639, 479), 3, (0, 0, 255), -1, self.cv.LINE_AA
+        )
+
+    def test_drawing_failure_releases_resources(self):
+        self.recognizer.start()
+        self.landmarker.detect_for_video.return_value = SimpleNamespace(
+            hand_landmarks=[[SimpleNamespace(x=x, y=y) for x, y in palm()]],
+            handedness=[],
+        )
+        self.cv.line.side_effect = RuntimeError("drawing failed")
+        with self.assertRaisesRegex(RuntimeError, "drawing failed"):
+            self.recognizer.read_event()
+        self.camera.release.assert_called_once()
+        self.landmarker.close.assert_called_once()
 
     def test_stop_closes_model_even_if_camera_release_raises(self):
         self.recognizer.start()

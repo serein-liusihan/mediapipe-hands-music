@@ -35,8 +35,9 @@ import time
 import urllib.request
 from collections import deque
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
+from itertools import pairwise
 from pathlib import Path
 from typing import Any
 
@@ -48,6 +49,15 @@ MODEL_URL = (
 )
 MODEL_SHA256 = "fbc2a30080c3c557093b5ddfc334698132eb341044ccee322ccf8bcf3607cde1"
 Point = tuple[float, float]
+# MediaPipe's 21 hand landmarks: thumb/fingers and the palm perimeter.
+_HAND_CHAINS = (
+    (0, 1, 2, 3, 4),
+    (5, 6, 7, 8),
+    (9, 10, 11, 12),
+    (13, 14, 15, 16),
+    (17, 18, 19, 20),
+    (0, 5, 9, 13, 17, 0),
+)
 
 
 def default_model_path() -> Path:
@@ -364,6 +374,8 @@ class MediaPipeGestureRecognizer:
     no hand returns NONE. After a read failure resources are closed, and the
     caller may start again. stop() belongs in the integration caller's finally.
     With mirror=False swipe directions use the raw image coordinate system.
+    Every event includes an independent BGR frame, even for NONE. Detected hand
+    landmarks are drawn after inference; consumers should copy before editing.
     """
 
     def __init__(
@@ -465,17 +477,52 @@ class MediaPipeGestureRecognizer:
             self._last_video_ms = video_ms
             result = self._landmarker.detect_for_video(image, video_ms)
             if not result.hand_landmarks:
-                return self._detector.detect(None, now=now)
+                return replace(self._detector.detect(None, now=now), frame=frame.copy())
             points = [(p.x, p.y * height / width) for p in result.hand_landmarks[0]]
             hand = (
                 result.handedness[0][0].category_name
                 if result.handedness and result.handedness[0]
                 else None
             )
-            return self._detector.detect(points, now=now, handedness=hand)
+            event = self._detector.detect(points, now=now, handedness=hand)
+            annotated_frame = self._annotate_frame(frame, result.hand_landmarks[0])
+            return replace(event, frame=annotated_frame)
         except BaseException:
             self.stop()
             raise
+
+    def _annotate_frame(self, frame: Any, landmarks: Sequence[Any]) -> Any:
+        """Draw on a copy using image coordinates, not detector aspect scaling."""
+        annotated = frame.copy()
+        if len(landmarks) != 21:
+            return annotated
+        height, width = frame.shape[:2]
+        pixels = [
+            (min(int(p.x * width), width - 1), min(int(p.y * height), height - 1))
+            if math.isfinite(p.x)
+            and math.isfinite(p.y)
+            and 0 <= p.x <= 1
+            and 0 <= p.y <= 1
+            else None
+            for p in landmarks
+        ]
+        for chain in _HAND_CHAINS:
+            for start, end in pairwise(chain):
+                if pixels[start] is not None and pixels[end] is not None:
+                    self._cv2.line(
+                        annotated,
+                        pixels[start],
+                        pixels[end],
+                        (0, 220, 0),
+                        2,
+                        self._cv2.LINE_AA,
+                    )
+        for point in pixels:
+            if point is not None:
+                self._cv2.circle(
+                    annotated, point, 3, (0, 0, 255), -1, self._cv2.LINE_AA
+                )
+        return annotated
 
     def stop(self) -> None:
         camera, landmarker = self._camera, self._landmarker
