@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import importlib
 import json
 import math
 import time
@@ -52,6 +53,7 @@ class TrialRecognizer(MediaPipeGestureRecognizer):
 
     trace: TextIO | None = None
     phase: str = "startup"
+    preview: TrialPreview | None = None
 
     def read_event(self) -> GestureEvent:
         event = super().read_event()
@@ -64,7 +66,83 @@ class TrialRecognizer(MediaPipeGestureRecognizer):
                 )
                 + "\n"
             )
+        if self.preview is not None:
+            self.preview.render(event, self.diagnostics, self.phase)
         return event
+
+
+class TrialPreview:
+    """Optional observer only: never reset the detector or filter its events."""
+
+    window = "Scored gesture test - Q / Esc to abort"
+
+    def __init__(self, seconds: float) -> None:
+        self.cv = importlib.import_module("cv2")
+        self.seconds = seconds
+        self.phase = ""
+        self.started = 0.0
+        self.last_event = "none"
+        self.event_count = 0
+        self.cv.namedWindow(self.window, self.cv.WINDOW_NORMAL)
+        self.cv.resizeWindow(self.window, 960, 720)
+
+    def render(self, event: GestureEvent, diagnostics: dict, phase: str) -> None:
+        now = time.monotonic()
+        if phase != self.phase:
+            self.phase, self.started = phase, now
+            self.last_event, self.event_count = "none", 0
+        if event.gesture is not GestureType.NONE:
+            self.last_event = event.gesture.value
+            self.event_count += 1
+        parts = phase.split(":")
+        expected = parts[0]
+        observing = parts[-1] == "observe"
+        heading = (
+            f"GO: {expected} | {max(0, self.seconds - (now - self.started)):.1f}s"
+            if observing
+            else "PREPARE: remove hand; wait for GO"
+        )
+        frame = event.frame.copy()
+        height, width = frame.shape[:2]
+        frame = self.cv.resize(frame, (960, max(240, round(height * 960 / width))))
+        # Put cues above the image so they never hide the entering hand.
+        frame = self.cv.copyMakeBorder(
+            frame, 150, 0, 0, 0, self.cv.BORDER_CONSTANT, value=(25, 25, 25)
+        )
+        lines = [
+            heading,
+            f"Trial {parts[1] if len(parts) > 1 else '?'} | Event: {self.last_event} | Count: {self.event_count}",
+            f"{'HAND TRACKED' if 'pose' in diagnostics else 'NO HAND'} | motion: {diagnostics.get('motion', '-')} | dx: {diagnostics.get('dx', '-')}",
+            "One move then lower hand | Q / Esc: abort",
+        ]
+        for index, text in enumerate(lines):
+            self.cv.putText(
+                frame,
+                text,
+                (14, 28 + index * 30),
+                self.cv.FONT_HERSHEY_SIMPLEX,
+                0.65,
+                (80, 230, 80) if observing else (80, 220, 255),
+                2,
+            )
+        if observing and expected in ("swipe_left", "swipe_right"):
+            start, end = (
+                ((910, 28), (770, 28))
+                if expected == "swipe_left"
+                else ((770, 28), (910, 28))
+            )
+            self.cv.arrowedLine(frame, start, end, (80, 230, 80), 3)
+        self.cv.imshow(self.window, frame)
+        if self.cv.waitKey(1) & 0xFF in (27, ord("q"), ord("Q")):
+            raise KeyboardInterrupt
+        if self.cv.getWindowProperty(self.window, self.cv.WND_PROP_VISIBLE) < 1:
+            raise KeyboardInterrupt
+
+    def close(self) -> None:
+        try:
+            self.cv.destroyWindow(self.window)
+        except self.cv.error:
+            pass
 
 
 @dataclass(frozen=True)
@@ -204,6 +282,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         action="store_true",
         help="保存逐帧判定原因与位移，不保存图像或关键点",
     )
+    parser.add_argument(
+        "--preview",
+        action="store_true",
+        help="实时显示骨架、动作方向和计分阶段，不保存图像",
+    )
     args = parser.parse_args(argv)
     if not args.tester.strip():
         parser.error("--tester 不能为空")
@@ -250,8 +333,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             input("准备好后按 Enter 打开摄像头；Ctrl+C 取消：")
             recognizer.start()
             for gesture in gestures:
+                if recognizer.preview is not None:
+                    recognizer.preview.close()
+                    recognizer.preview = None
                 print(f"\n下一组：{gesture.value}，{INSTRUCTIONS[gesture]}", flush=True)
                 input("阅读动作要求后按 Enter 开始这一组：")
+                if args.preview and recognizer.preview is None:
+                    recognizer.preview = TrialPreview(args.seconds)
                 for index in range(1, args.trials + 1):
                     recognizer.phase = f"{gesture.value}:{index}:prepare"
                     print(
@@ -294,12 +382,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         try:
             recognizer.stop()
         finally:
+            if recognizer.preview is not None:
+                recognizer.preview.close()
             if recognizer.trace is not None:
                 recognizer.trace.close()
             completed = sum(row.outcome in COMPLETE_OUTCOMES for row in results)
             summary = {
                 "tester": args.tester,
                 "notes": args.notes,
+                "preview": args.preview,
                 "planned_trials": planned_trials,
                 "completed_trials": completed,
                 "session_complete": completed == planned_trials and not session_error,

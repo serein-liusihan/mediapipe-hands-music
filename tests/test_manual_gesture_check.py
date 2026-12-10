@@ -3,9 +3,10 @@
 import io
 import json
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from manual_gesture_check import (
+    TrialPreview,
     TrialRecognizer,
     collect_trial,
     summarize,
@@ -40,6 +41,53 @@ def event(gesture, confidence=0.9):
 
 
 class ManualScoringTests(unittest.TestCase):
+    def test_preview_does_not_filter_wrong_or_repeated_events(self):
+        recognizer = TrialRecognizer()
+        recognizer.preview = MagicMock()
+        recognizer.phase = "swipe_right:1:observe"
+        events = [event(GestureType.SWIPE_LEFT), event(GestureType.SWIPE_RIGHT)]
+        with patch(
+            "manual_gesture_check.MediaPipeGestureRecognizer.read_event",
+            side_effect=events,
+        ):
+            self.assertIs(recognizer.read_event(), events[0])
+            self.assertIs(recognizer.read_event(), events[1])
+        self.assertEqual(recognizer.preview.render.call_count, 2)
+        self.assertIs(recognizer.preview.render.call_args.args[0], events[1])
+
+    def test_preview_abort_is_not_counted_as_completed_trial(self):
+        recognizer = TrialRecognizer()
+        recognizer.preview = MagicMock()
+        recognizer.preview.render.side_effect = KeyboardInterrupt
+        with patch(
+            "manual_gesture_check.MediaPipeGestureRecognizer.read_event",
+            return_value=event(GestureType.NONE),
+        ):
+            row = collect_trial(recognizer, GestureType.SWIPE_LEFT, 1, 6)
+        self.assertEqual(row.outcome, "aborted")
+        self.assertEqual(summarize([row])["swipe_left"]["completed"], 0)
+
+    def test_preview_retains_last_event_until_phase_changes(self):
+        cv = MagicMock()
+        cv.waitKey.return_value = -1
+        cv.getWindowProperty.return_value = 1
+        frame = MagicMock()
+        frame.shape = (480, 640, 3)
+        frame.copy.return_value = frame
+        with patch("manual_gesture_check.importlib.import_module", return_value=cv):
+            preview = TrialPreview(6)
+        preview.render(
+            GestureEvent(GestureType.SWIPE_LEFT, 0.8, frame=frame),
+            {},
+            "swipe_right:1:observe",
+        )
+        preview.render(GestureEvent(frame=frame), {}, "swipe_right:1:observe")
+        self.assertEqual((preview.last_event, preview.event_count), ("swipe_left", 1))
+        preview.render(GestureEvent(frame=frame), {}, "swipe_right:2:prepare")
+        self.assertEqual((preview.last_event, preview.event_count), ("none", 0))
+        preview.close()
+        cv.destroyWindow.assert_called_once()
+
     def test_diagnostic_trace_preserves_event_and_records_trial_phase(self):
         recognizer = TrialRecognizer()
         recognizer.trace = io.StringIO()
