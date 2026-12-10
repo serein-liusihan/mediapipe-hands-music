@@ -4,7 +4,7 @@ from pathlib import Path
 
 from mediapipe_hands_music.demo import DemoGestureRecognizer, DemoPlayer, DemoUI
 from mediapipe_hands_music.logging_utils import CsvTestLogger
-from mediapipe_hands_music.models import GestureEvent, GestureType, MusicCommand, PlayerCommand, PlayerStatus
+from mediapipe_hands_music.models import GestureEvent, GestureType, MusicCommand, PlayerCommand, PlayerStatus, UISnapshot
 from mediapipe_hands_music.service import GestureMusicService
 
 
@@ -16,6 +16,15 @@ class RecordingPlayer(DemoPlayer):
     def execute(self, command: PlayerCommand) -> PlayerStatus:
         self.commands.append(command.command)
         return super().execute(command)
+
+
+class SnapshotCapturingUI(DemoUI):
+    def __init__(self):
+        super().__init__()
+        self.snapshots = []
+
+    def render(self, snapshot: UISnapshot) -> None:
+        self.snapshots.append(snapshot)
 
 
 class ServiceTests(unittest.TestCase):
@@ -76,6 +85,18 @@ class ServiceTests(unittest.TestCase):
             service.stop()
             self.assertIn("recognized_gesture", path.read_text(encoding="utf-8-sig"))
             self.assertIn("swipe_right", path.read_text(encoding="utf-8-sig"))
+
+    def test_frame_is_forwarded_to_ui_snapshot(self):
+        ui = SnapshotCapturingUI()
+        frame = object()
+        service = GestureMusicService(
+            DemoGestureRecognizer(), RecordingPlayer(), ui,
+        )
+        service.start()
+        service.process_event(GestureEvent(GestureType.OPEN_PALM, 0.9, "f1", frame=frame))
+        service.stop()
+        self.assertEqual(len(ui.snapshots), 1)
+        self.assertIs(ui.snapshots[0].frame, frame)
 
 
 if __name__ == "__main__":
