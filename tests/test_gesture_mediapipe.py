@@ -129,6 +129,74 @@ class DetectorTests(unittest.TestCase):
         events += self.feed(palm(dx=0.25), start=0.30, count=40)
         self.assertEqual(valid_events(events), [GestureType.SWIPE_RIGHT])
 
+    def test_one_continuous_swipe_does_not_repeat_after_cooldown(self):
+        for direction, expected in (
+            (-1, GestureType.SWIPE_LEFT),
+            (1, GestureType.SWIPE_RIGHT),
+        ):
+            detector = module.LandmarkGestureDetector()
+            events = [
+                detector.detect(palm(dx=direction * i * 0.015), now=i * 0.04)
+                for i in range(31)
+            ]
+            self.assertEqual(valid_events(events), [expected])
+
+    def test_return_motion_and_hand_label_change_do_not_trigger_another_swipe(self):
+        events = [
+            self.detector.detect(palm(dx=i * 0.025), now=i * 0.05, handedness="Right")
+            for i in range(13)
+        ]
+        events += [
+            self.detector.detect(
+                palm(dx=0.30 - i * 0.025), now=0.65 + i * 0.05, handedness="Left"
+            )
+            for i in range(13)
+        ]
+        self.assertEqual(valid_events(events), [GestureType.SWIPE_RIGHT])
+
+    def test_removing_or_closing_hand_rearms_swipe(self):
+        for released in (None, fist()):
+            self.detector = module.LandmarkGestureDetector()
+            events = [
+                self.detector.detect(
+                    palm(dx=i * 0.025), now=i * 0.05, handedness="Right"
+                )
+                for i in range(9)
+            ]
+            events += self.feed(released, start=0.45, count=10)
+            events += [
+                self.detector.detect(
+                    palm(dx=-i * 0.025), now=1.0 + i * 0.05, handedness="Right"
+                )
+                for i in range(9)
+            ]
+            self.assertEqual(
+                valid_events(events), [GestureType.SWIPE_RIGHT, GestureType.SWIPE_LEFT]
+            )
+
+    def test_brief_tracking_loss_does_not_rearm_swipe(self):
+        events = [
+            self.detector.detect(palm(dx=i * 0.025), now=i * 0.05) for i in range(9)
+        ]
+        events.append(self.detector.detect(None, now=0.45))
+        events += [
+            self.detector.detect(palm(dx=0.2 - i * 0.025), now=0.5 + i * 0.05)
+            for i in range(20)
+        ]
+        self.assertEqual(valid_events(events), [GestureType.SWIPE_RIGHT])
+
+    def test_frame_gap_does_not_count_as_observed_hand_release(self):
+        events = [
+            self.detector.detect(palm(dx=i * 0.025), now=i * 0.05) for i in range(9)
+        ]
+        events.append(self.detector.detect(None, now=0.45))
+        events.append(self.detector.detect(None, now=10.0))
+        events += [
+            self.detector.detect(palm(dx=-i * 0.025), now=10.05 + i * 0.05)
+            for i in range(13)
+        ]
+        self.assertEqual(valid_events(events), [GestureType.SWIPE_RIGHT])
+
     def test_swipe_with_relaxed_thumb_and_one_bent_finger(self):
         # Waving need not satisfy the stricter five-finger playback pose.
         for direction, expected in (

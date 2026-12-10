@@ -16,6 +16,7 @@ An explicit model_path can be supplied when integrating with another runtime.
 
 Controls: hold five fingers open briefly; relax the hand before repeating.
 Swipe a relaxed open hand horizontally in under three quarters of a second.
+Remove or close the hand briefly before swiping again; the return motion is ignored.
 Left/right use the mirrored camera view by default. Pinch thumb and index,
 release to repeat.
 Only one hand is tracked. Scores are geometric heuristics, NOT calibrated
@@ -114,6 +115,8 @@ class LandmarkGestureDetector:
         self._candidate_since = 0.0
         self._latched = GestureType.NONE
         self._release_since: float | None = None
+        self._swipe_latched = False
+        self._swipe_release_since: float | None = None
         self._last_emit = -math.inf
         self._last_frame: float | None = None
         self._last_hand: str | None = None
@@ -133,6 +136,7 @@ class LandmarkGestureDetector:
             stamp = self._last_timestamp + timedelta(microseconds=1)
         self._last_timestamp = stamp
         self.diagnostics["event"] = gesture.value
+        self.diagnostics["swipe_latched"] = self._swipe_latched
         return GestureEvent(
             gesture, score, stamp.isoformat(timespec="microseconds"), hand
         )
@@ -208,6 +212,16 @@ class LandmarkGestureDetector:
         self.diagnostics["reset"] = "stable_hand_change"
         return True
 
+    def _release_swipe(self, wave_hand: bool, now: float) -> None:
+        """Require observed release; cooldown alone cannot end a single swipe."""
+        if not self._swipe_latched or wave_hand:
+            self._swipe_release_since = None
+        elif self._swipe_release_since is None:
+            self._swipe_release_since = now
+        elif now - self._swipe_release_since >= self.config.release_seconds:
+            self._swipe_latched = False
+            self._swipe_release_since = None
+
     def _swipe(self) -> GestureType:
         if len(self._history) < 3:
             self.diagnostics["motion"] = "need_more_frames"
@@ -265,6 +279,7 @@ class LandmarkGestureDetector:
         ):
             self._clear_motion()
             self._pending_hand = None
+            self._swipe_release_since = None
             self.diagnostics["reset"] = "frame_gap"
         self._last_frame = now
         valid = (
@@ -285,6 +300,7 @@ class LandmarkGestureDetector:
             self._clear_motion()
             self._last_hand = self._pending_hand = None
             self._release(GestureType.NONE, now)
+            self._release_swipe(False, now)
             return self._event(GestureType.NONE, 0.0, None)
 
         center = tuple(
@@ -320,6 +336,13 @@ class LandmarkGestureDetector:
             else pose
         )
         self._release(release_pose, now)
+        self._release_swipe(wave_hand, now)
+
+        if wave_hand and self._swipe_latched:
+            self._history.clear()
+            self._candidate = GestureType.NONE
+            self.diagnostics["motion"] = "wait_for_hand_release"
+            return self._event(GestureType.NONE, 0.0, handedness)
 
         # Swipes take precedence over static open palms. Pinches never swipe.
         if wave_hand:
@@ -336,6 +359,8 @@ class LandmarkGestureDetector:
             ):
                 self._last_emit = now
                 self._latched = GestureType.OPEN_PALM
+                self._swipe_latched = True
+                self._swipe_release_since = None
                 self._history.clear()
                 self._candidate = GestureType.NONE
                 return self._event(swipe, 0.8, handedness)
