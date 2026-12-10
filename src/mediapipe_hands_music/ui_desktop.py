@@ -6,10 +6,9 @@ The integration layer calls:
     DesktopUI.is_running()
     DesktopUI.stop()
 
-The public UISnapshot contract currently contains recognition and player state,
-but not a camera frame. Therefore this first version renders a clearly marked
-camera area and never opens a camera itself. Camera ownership remains in member
-one's recognizer.
+The latest UISnapshot contract contains an optional BGR frame. The UI renders
+that frame when available and shows a clear placeholder when it is None. Camera
+ownership remains in member one's recognizer; the UI never opens a camera.
 """
 
 from __future__ import annotations
@@ -17,7 +16,7 @@ from __future__ import annotations
 import time
 import tkinter as tk
 from dataclasses import replace
-from typing import Iterable
+from typing import Any, Iterable
 
 from .interfaces import UIInterface
 from .models import GestureType, MusicCommand, PlayerStatus, UISnapshot
@@ -91,6 +90,33 @@ def format_volume(volume: float) -> str:
     return f"{int(round(max(0.0, min(1.0, volume)) * 100))}%"
 
 
+def frame_to_ppm(frame: Any, max_width: int = 640, max_height: int = 420) -> bytes:
+    """Convert an OpenCV BGR frame to PPM bytes accepted by tk.PhotoImage."""
+    try:
+        import numpy as np
+    except ImportError as exc:
+        raise RuntimeError("显示摄像头画面需要 numpy") from exc
+
+    array = np.asarray(frame)
+    if array.ndim != 3 or array.shape[2] < 3 or array.shape[0] < 1 or array.shape[1] < 1:
+        raise ValueError("frame 必须是 H×W×3 的 BGR 图像")
+    if array.dtype != np.uint8:
+        array = np.clip(array, 0, 255).astype(np.uint8)
+
+    height, width = array.shape[:2]
+    scale = min(max_width / width, max_height / height)
+    if scale < 1.0:
+        new_width = max(1, int(width * scale))
+        new_height = max(1, int(height * scale))
+        y_indices = (np.arange(new_height) * height // new_height).astype(np.intp)
+        x_indices = (np.arange(new_width) * width // new_width).astype(np.intp)
+        array = array[y_indices][:, x_indices]
+
+    rgb = np.ascontiguousarray(array[:, :, :3][:, :, ::-1])
+    header = f"P6\n{rgb.shape[1]} {rgb.shape[0]}\n255\n".encode("ascii")
+    return header + rgb.tobytes()
+
+
 class DesktopUI(UIInterface):
     """Tkinter implementation of the team's UIInterface.
 
@@ -108,6 +134,7 @@ class DesktopUI(UIInterface):
         self._closed_by_user = False
         self._labels: dict[str, tk.Label] = {}
         self._widgets: dict[str, tk.Widget] = {}
+        self._photo: tk.PhotoImage | None = None
 
     # ---------------- UIInterface ----------------
     def start(self) -> None:
@@ -241,19 +268,23 @@ class DesktopUI(UIInterface):
 
         camera = tk.Frame(card, bg=COLORS["black"], highlightbackground=COLORS["border"], highlightthickness=1)
         camera.grid(row=1, column=0, sticky="nsew", padx=16, pady=(0, 10))
+        self._widgets["camera"] = camera
         placeholder = (
             "摄像头预览区域\n"
-            "当前统一接口只传递识别结果和播放状态\n"
-            "实时画面由成员一/成员四在联调阶段提供"
+            "等待 snapshot.frame 画面\n"
+            "frame 为 None 时显示此占位符"
         )
-        tk.Label(
+        self._labels["camera_placeholder"] = tk.Label(
             camera,
             text=placeholder,
             bg=COLORS["black"],
             fg=COLORS["muted"],
             font=(FONT, 13),
             justify="center",
-        ).place(relx=0.5, rely=0.5, anchor="center")
+        )
+        self._labels["camera_placeholder"].place(relx=0.5, rely=0.5, anchor="center")
+        self._labels["camera_image"] = tk.Label(camera, bg=COLORS["black"], bd=0)
+        self._labels["camera_image"].place_forget()
 
         hint = tk.Label(
             card,
@@ -434,6 +465,11 @@ class DesktopUI(UIInterface):
 
     # ---------------- State updates ----------------
     def _update_labels(self, snapshot: UISnapshot) -> None:
+        frame_present = snapshot.frame is not None
+        frame_ok = self._render_frame(snapshot.frame) if frame_present else False
+        if not frame_present:
+            self._show_camera_placeholder()
+
         player = snapshot.player
         gesture = gesture_label(snapshot.gesture)
         gesture_color = COLORS["green"] if snapshot.gesture is not GestureType.NONE else COLORS["yellow"]
@@ -466,14 +502,51 @@ class DesktopUI(UIInterface):
             message_color = COLORS["muted"]
         self._labels["message"].configure(text=message, fg=message_color)
         self._labels["status"].configure(text=message, fg=message_color)
-        self._labels["camera_status"].configure(
-            text="识别模块已连接" if snapshot.gesture is not GestureType.NONE else "等待识别模块",
-            fg=COLORS["green"] if snapshot.gesture is not GestureType.NONE else COLORS["yellow"],
-        )
+        if frame_ok:
+            camera_text, camera_color = "画面接收中", COLORS["green"]
+        elif frame_present:
+            camera_text, camera_color = "画面显示失败", COLORS["red"]
+        elif snapshot.gesture is not GestureType.NONE:
+            camera_text, camera_color = "识别结果已接收", COLORS["green"]
+        else:
+            camera_text, camera_color = "等待识别模块", COLORS["yellow"]
+        self._labels["camera_status"].configure(text=camera_text, fg=camera_color)
         self._labels["window_status"].configure(
             text="需要处理" if player.error else "运行中",
             fg=COLORS["red"] if player.error else COLORS["green"],
         )
+
+    def _render_frame(self, frame: Any) -> bool:
+        """Convert and display one BGR frame. Return whether display succeeded."""
+        camera = self._widgets.get("camera")
+        if camera is None:
+            return False
+        max_width = max(160, camera.winfo_width() - 8)
+        max_height = max(120, camera.winfo_height() - 8)
+        try:
+            ppm = frame_to_ppm(frame, max_width=max_width, max_height=max_height)
+            photo = tk.PhotoImage(data=ppm, format="PPM")
+        except Exception as exc:
+            self._show_camera_placeholder(f"画面显示失败：{exc}")
+            return False
+
+        self._photo = photo
+        self._labels["camera_placeholder"].place_forget()
+        image_label = self._labels["camera_image"]
+        image_label.configure(image=photo, text="")
+        image_label.place(relx=0.5, rely=0.5, anchor="center")
+        return True
+
+    def _show_camera_placeholder(self, text: str | None = None) -> None:
+        image_label = self._labels.get("camera_image")
+        if image_label is not None:
+            image_label.configure(image="", text="")
+            image_label.place_forget()
+        placeholder = self._labels.get("camera_placeholder")
+        if placeholder is not None:
+            if text:
+                placeholder.configure(text=text, fg=COLORS["red"])
+            placeholder.place(relx=0.5, rely=0.5, anchor="center")
 
     # ---------------- Help and lifecycle ----------------
     def _process_events(self) -> None:
@@ -512,7 +585,7 @@ class DesktopUI(UIInterface):
             "· 识别结果不确定：等待下一次手势，不要快速重复。",
             "· 播放器报错：查看界面底部的错误提示并联系成员二。",
             "",
-            "说明：当前统一接口只传递识别和播放状态，摄像头画面由成员一/成员四的识别窗口提供。",
+            "说明：摄像头画面来自 snapshot.frame；frame 为 None 时显示占位符。",
         ])
         body = tk.Label(
             win,
@@ -558,28 +631,49 @@ class DesktopUI(UIInterface):
                 pass
 
 
+def _demo_frame(step: int):
+    """Build a simple BGR test pattern when NumPy is available."""
+    try:
+        import numpy as np
+    except ImportError:
+        return None
+
+    height, width = 360, 640
+    frame = np.zeros((height, width, 3), dtype=np.uint8)
+    x = np.linspace(0, 255, width, dtype=np.uint8)
+    frame[:, :, 0] = x[None, :]
+    frame[:, :, 1] = np.linspace(20, 110, height, dtype=np.uint8)[:, None]
+    frame[:, :, 2] = 35
+
+    # A moving colored block makes it obvious that frames are updating.
+    left = 80 + (step % 4) * 90
+    frame[110:260, left:left + 150] = (45, 190, 235)
+    frame[135:235, left + 25:left + 125] = (165, 90, 45)
+    return frame
+
+
 def _demo_snapshots() -> Iterable[UISnapshot]:
     """Yield a short visual demonstration without importing another module."""
     base = PlayerStatus(track_name="demo-track.mp3", volume=0.7)
-    yield UISnapshot(GestureType.NONE, 0.0, replace(base), "等待识别结果…")
+    yield UISnapshot(GestureType.NONE, 0.0, replace(base), "等待识别结果…", _demo_frame(0))
 
     base.is_playing = True
     base.last_command = MusicCommand.PLAY
-    yield UISnapshot(GestureType.OPEN_PALM, 0.95, replace(base), "五指张开：开始播放")
+    yield UISnapshot(GestureType.OPEN_PALM, 0.95, replace(base), "五指张开：开始播放", _demo_frame(1))
 
     base.last_command = MusicCommand.NEXT
     base.track_index = 1
     base.track_name = "next-track.mp3"
-    yield UISnapshot(GestureType.SWIPE_RIGHT, 0.92, replace(base), "向右挥动：切换下一首")
+    yield UISnapshot(GestureType.SWIPE_RIGHT, 0.92, replace(base), "向右挥动：切换下一首", _demo_frame(2))
 
     base.last_command = MusicCommand.PREVIOUS
     base.track_index = 0
     base.track_name = "demo-track.mp3"
-    yield UISnapshot(GestureType.SWIPE_LEFT, 0.91, replace(base), "向左挥动：切换上一首")
+    yield UISnapshot(GestureType.SWIPE_LEFT, 0.91, replace(base), "向左挥动：切换上一首", _demo_frame(3))
 
     base.is_muted = True
     base.last_command = MusicCommand.TOGGLE_MUTE
-    yield UISnapshot(GestureType.PINCH, 0.93, replace(base), "捏合：已静音")
+    yield UISnapshot(GestureType.PINCH, 0.93, replace(base), "捏合：已静音", _demo_frame(4))
 
 
 def run_demo() -> None:
