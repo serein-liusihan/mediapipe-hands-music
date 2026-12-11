@@ -18,9 +18,14 @@ vision = [
 audio = [
   "pygame>=2.5",
 ]
+all = [
+  "mediapipe>=0.10.14",
+  "opencv-python>=4.8.0",
+  "pygame>=2.5",
+]
 
 [project.scripts]
-gesture-music-demo = "mediapipe_hands_music.main:main"
+gesture-music = "mediapipe_hands_music.main:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
