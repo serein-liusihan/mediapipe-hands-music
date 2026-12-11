@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
 import importlib
 import json
 import math
@@ -23,6 +24,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import TextIO
 
+from mediapipe_hands_music import gesture_mediapipe
 from mediapipe_hands_music.gesture_mediapipe import MediaPipeGestureRecognizer
 from mediapipe_hands_music.interfaces import GestureRecognizer
 from mediapipe_hands_music.models import GestureEvent, GestureType
@@ -258,6 +260,38 @@ def summarize(results: Sequence[TrialResult]) -> dict:
     return summary
 
 
+def assess_recognition_gate(
+    results: Sequence[TrialResult], *, session_complete: bool
+) -> dict:
+    """PR #1 numerical gate only; safety checks and human observations are separate."""
+    gestures = summarize(results)
+    completed = sum(row["completed"] for row in gestures.values())
+    correct = sum(row["correct"] for row in gestures.values())
+    enough = all(row["completed"] >= 20 for row in gestures.values())
+    per_gesture = all(
+        row["completed"] > 0 and row["correct"] * 5 >= row["completed"] * 4
+        for row in gestures.values()
+    )
+    overall = completed > 0 and correct * 10 >= completed * 9
+    interrupted = any(row.outcome not in COMPLETE_OUTCOMES for row in results)
+    return {
+        "minimum_trials_per_gesture": 20,
+        "minimum_fraction_per_gesture": 0.8,
+        "minimum_fraction_overall": 0.9,
+        "completed": completed,
+        "correct": correct,
+        "enough_trials": enough,
+        "per_gesture_passed": per_gesture,
+        "overall_passed": overall,
+        "passed": session_complete
+        and not interrupted
+        and enough
+        and per_gesture
+        and overall,
+        "scope": "recognition counts only; not automatic PR approval or safety verification",
+    }
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="真人手势验收：四种手势各 20 次，保存 CSV 与汇总"
@@ -272,6 +306,22 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     parser.add_argument("--camera", type=int, default=0)
     parser.add_argument("--notes", default="", help="光照、距离、角度等实验条件")
+    parser.add_argument(
+        "--acceptance",
+        action="store_true",
+        help="按 PR #1 的 80%/90% 标准复测；失败退出码为 2",
+    )
+    parser.add_argument("--lighting", default="", help="实际光照条件")
+    parser.add_argument(
+        "--distance-cm", type=float, help="手与摄像头的大致距离（厘米）"
+    )
+    parser.add_argument("--method", default="", help="实际动作方法与指导方式")
+    parser.add_argument(
+        "--tester-change",
+        choices=["different", "same", "unknown"],
+        default="unknown",
+        help="与上次正式测试相比是否换人",
+    )
     parser.add_argument(
         "--gesture",
         choices=[g.value for g in GESTURES] + ["swipes"],
@@ -297,6 +347,21 @@ def main(argv: Sequence[str] | None = None) -> int:
         or args.camera < 0
     ):
         parser.error("次数、观察时间必须为正值，摄像头编号不能为负数")
+    if args.distance_cm is not None and (
+        not math.isfinite(args.distance_cm) or args.distance_cm <= 0
+    ):
+        parser.error("--distance-cm 必须为有限正数")
+    if args.acceptance and (
+        args.trials < 20
+        or args.gesture
+        or not args.lighting.strip()
+        or not args.method.strip()
+        or args.distance_cm is None
+        or args.tester_change == "unknown"
+    ):
+        parser.error(
+            "正式复测需四种手势各至少20次，并填写 --lighting、--distance-cm、--method、--tester-change（different 或 same）"
+        )
 
     args.output_dir.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S_%fZ")
@@ -313,6 +378,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         else GESTURES
     )
     planned_trials = len(gestures) * args.trials
+    source_hashes = {
+        "detector": hashlib.sha256(
+            Path(gesture_mediapipe.__file__).read_bytes()
+        ).hexdigest(),
+        "test_script": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+    }
     session_error = ""
     exit_code = 0
     print(f"将测试 {planned_trials} 次。CSV: {csv_path}", flush=True)
@@ -391,6 +462,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "tester": args.tester,
                 "notes": args.notes,
                 "preview": args.preview,
+                "environment": {
+                    "lighting": args.lighting,
+                    "distance_cm": args.distance_cm,
+                    "method": args.method,
+                    "tester_change": args.tester_change,
+                },
+                "source_sha256_at_start": source_hashes,
                 "planned_trials": planned_trials,
                 "completed_trials": completed,
                 "session_complete": completed == planned_trials and not session_error,
@@ -403,6 +481,15 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "timing_note": "cue_to_first_event_ms 包括人的反应时间，不是系统命令响应时间",
                 "gestures": summarize(results),
             }
+            summary["recognition_gate"] = assess_recognition_gate(
+                results, session_complete=summary["session_complete"]
+            )
+            if (
+                args.acceptance
+                and not summary["recognition_gate"]["passed"]
+                and exit_code == 0
+            ):
+                exit_code = 2
             with summary_path.open("x", encoding="utf-8") as stream:
                 json.dump(summary, stream, ensure_ascii=False, indent=2)
             print(
@@ -413,6 +500,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                 row = summary["gestures"][gesture.value]
                 print(
                     f"{gesture.value}: 正确 {row['correct']}/{row['completed']}",
+                    flush=True,
+                )
+            if args.acceptance:
+                print(
+                    f"识别数量/正确率门槛：{'通过' if summary['recognition_gate']['passed'] else '未通过'}；不代表整个项目验收通过。",
                     flush=True,
                 )
     return exit_code

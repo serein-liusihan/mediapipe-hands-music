@@ -337,6 +337,8 @@ class LandmarkGestureDetector:
         )
         self._release(release_pose, now)
         self._release_swipe(wave_hand, now)
+        if pose is not self._candidate:
+            self._candidate, self._candidate_since = pose, now
 
         if wave_hand and self._swipe_latched:
             self._history.clear()
@@ -365,14 +367,22 @@ class LandmarkGestureDetector:
                 self._candidate = GestureType.NONE
                 return self._event(swipe, 0.8, handedness)
             if len(self._history) > 1:
-                motion = max(p[1] for p in self._history) - min(
-                    p[1] for p in self._history
-                )
-                vertical = max(p[2] for p in self._history) - min(
-                    p[2] for p in self._history
+                # Static poses need a quiet hold interval, not a quiet entire
+                # swipe window. Old entry motion must not block a settled palm.
+                recent = [
+                    p
+                    for p in self._history
+                    if now - p[0] <= self.config.hold_seconds + 1e-9
+                ]
+                motion = max(p[1] for p in recent) - min(p[1] for p in recent)
+                vertical = max(p[2] for p in recent) - min(p[2] for p in recent)
+                self.diagnostics.update(
+                    static_dx=round(motion, 4),
+                    static_dy=round(vertical, 4),
+                    static_hold_seconds=round(now - self._candidate_since, 4),
+                    static_blocked=max(motion, vertical) > 0.04,
                 )
                 if max(motion, vertical) > 0.04:
-                    self._candidate = GestureType.NONE
                     return self._event(GestureType.NONE, 0.0, handedness)
         else:
             self._history.clear()

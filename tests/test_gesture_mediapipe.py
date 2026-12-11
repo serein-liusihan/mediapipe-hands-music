@@ -83,6 +83,29 @@ class DetectorTests(unittest.TestCase):
             valid_events(self.feed(pinch(), count=100)), [GestureType.PINCH]
         )
 
+    def test_open_palm_settles_after_vertical_entry_without_waiting_swipe_window(self):
+        events = [
+            self.detector.detect(palm(dy=-min(i, 4) * 0.04), now=i * 0.05)
+            for i in range(15)
+        ]
+        self.assertEqual(valid_events(events), [GestureType.OPEN_PALM])
+        events += self.feed(palm(dy=-0.16), start=0.75, count=60)
+        self.assertEqual(valid_events(events), [GestureType.OPEN_PALM])
+
+    def test_brief_settle_after_entry_does_not_trigger_playback(self):
+        events = [
+            self.detector.detect(palm(dy=-min(i, 4) * 0.04), now=i * 0.05)
+            for i in range(9)
+        ]
+        events += self.feed(None, start=0.45)
+        self.assertEqual(valid_events(events), [])
+
+    def test_continuous_vertical_motion_does_not_trigger_static_palm(self):
+        events = [
+            self.detector.detect(palm(dy=-i * 0.015), now=i * 0.05) for i in range(40)
+        ]
+        self.assertEqual(valid_events(events), [])
+
     def test_release_rearms_open_palm(self):
         events = self.feed(palm())
         events += self.feed(fist(), start=0.60)
