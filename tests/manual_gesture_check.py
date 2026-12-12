@@ -114,7 +114,7 @@ class TrialPreview:
         lines = [
             heading,
             f"Trial {parts[1] if len(parts) > 1 else '?'} | Event: {self.last_event} | Count: {self.event_count}",
-            f"{'HAND TRACKED' if 'pose' in diagnostics else 'NO HAND'} | motion: {diagnostics.get('motion', '-')} | dx: {diagnostics.get('dx', '-')}",
+            f"{'HAND TRACKED' if diagnostics.get('hand_valid') else 'NO HAND'} | motion: {diagnostics.get('motion', '-')} | dx: {diagnostics.get('dx', '-')}",
             "One move then lower hand | Q / Esc: abort",
         ]
         for index, text in enumerate(lines):
@@ -309,7 +309,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument(
         "--acceptance",
         action="store_true",
-        help="按 PR #1 的 80%/90% 标准复测；失败退出码为 2",
+        help="按 PR #1 的 80%%/90%% 标准复测；失败退出码为 2",
     )
     parser.add_argument("--lighting", default="", help="实际光照条件")
     parser.add_argument(
@@ -469,6 +469,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "tester_change": args.tester_change,
                 },
                 "source_sha256_at_start": source_hashes,
+                "diagnostic_schema_version": 2,
+                "source_paths": {
+                    "detector": str(Path(gesture_mediapipe.__file__).resolve()),
+                    "test_script": str(Path(__file__).resolve()),
+                },
                 "planned_trials": planned_trials,
                 "completed_trials": completed,
                 "session_complete": completed == planned_trials and not session_error,

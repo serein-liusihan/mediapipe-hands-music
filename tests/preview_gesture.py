@@ -61,7 +61,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 event = recognizer.read_event()
                 trace = recognizer.diagnostics
                 frames += 1
-                tracked = "pose" in trace
+                tracked = trace.get("hand_valid", False)
                 tracked_frames += tracked
                 if event.gesture is not GestureType.NONE:
                     last_event, event_at = event.gesture.value, time.monotonic()

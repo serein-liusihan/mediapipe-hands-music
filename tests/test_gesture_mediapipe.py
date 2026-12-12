@@ -108,14 +108,14 @@ class DetectorTests(unittest.TestCase):
 
     def test_release_rearms_open_palm(self):
         events = self.feed(palm())
-        events += self.feed(fist(), start=0.60)
-        events += self.feed(palm(), start=1.20)
+        events += self.feed(fist(), start=0.60, count=18)
+        events += self.feed(palm(), start=1.50)
         self.assertEqual(valid_events(events), [GestureType.OPEN_PALM] * 2)
 
     def test_release_rearms_pinch(self):
         events = self.feed(pinch())
-        events += self.feed(fist(), start=0.60)
-        events += self.feed(pinch(), start=1.20)
+        events += self.feed(fist(), start=0.60, count=18)
+        events += self.feed(pinch(), start=1.50)
         self.assertEqual(valid_events(events), [GestureType.PINCH] * 2)
 
     def test_single_frame_loss_does_not_retrigger(self):
@@ -249,10 +249,11 @@ class DetectorTests(unittest.TestCase):
             ]
             self.assertEqual(valid_events(events), [expected])
 
-    def test_relaxed_stationary_hand_does_not_trigger_playback(self):
+    def test_two_finger_stationary_hand_does_not_trigger_playback(self):
         points = palm()
         points[4] = (0.46, 0.64)
         points[20] = (0.64, 0.70)
+        points[16] = (0.57, 0.70)
         self.assertEqual(valid_events(self.feed(points, count=100)), [])
 
     def test_moving_fist_or_pinch_does_not_swipe(self):
@@ -424,18 +425,18 @@ class DetectorTests(unittest.TestCase):
         service = GestureMusicService(MagicMock(), player, MagicMock())
         with contextlib.redirect_stdout(io.StringIO()):
             events = self.feed(palm())
-            events += self.feed(fist(), start=0.60)
-            events += self.feed(palm(), start=1.20)
-            events += self.feed(fist(), start=1.80)
-            events += self.feed(pinch(), start=2.40)
-            events += self.feed(fist(), start=3.00)
+            events += self.feed(fist(), start=0.60, count=18)
+            events += self.feed(palm(), start=1.50)
+            events += self.feed(fist(), start=2.10, count=18)
+            events += self.feed(pinch(), start=3.00)
+            events += self.feed(fist(), start=3.60, count=18)
             events += [
-                self.detector.detect(palm(dx=-i * 0.05), now=3.60 + i * 0.05)
+                self.detector.detect(palm(dx=-i * 0.05), now=4.50 + i * 0.05)
                 for i in range(6)
             ]
-            events += self.feed(fist(), start=3.90)
+            events += self.feed(fist(), start=4.80, count=18)
             events += [
-                self.detector.detect(palm(dx=i * 0.05), now=4.50 + i * 0.05)
+                self.detector.detect(palm(dx=i * 0.05), now=5.70 + i * 0.05)
                 for i in range(6)
             ]
             for event in events:
