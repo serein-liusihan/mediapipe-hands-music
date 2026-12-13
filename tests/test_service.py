@@ -86,6 +86,32 @@ class ServiceTests(unittest.TestCase):
             self.assertIn("recognized_gesture", path.read_text(encoding="utf-8-sig"))
             self.assertIn("swipe_right", path.read_text(encoding="utf-8-sig"))
 
+    def test_none_event_refreshes_player_status(self):
+        ui = SnapshotCapturingUI()
+        player = RecordingPlayer()
+        player.get_status = lambda: PlayerStatus(
+            is_playing=False, track_name="finished.mp3", last_command=MusicCommand.PLAY,
+        )
+        service = GestureMusicService(DemoGestureRecognizer(), player, ui)
+        service.start()
+        service.process_event(GestureEvent(GestureType.OPEN_PALM, 0.9, "play"))
+        service.process_event(GestureEvent(GestureType.NONE, 0.0, "ended"))
+        self.assertFalse(ui.snapshots[-1].player.is_playing)
+        self.assertEqual(ui.snapshots[-1].player.track_name, "finished.mp3")
+        service.stop()
+
+    def test_tester_is_written_to_record(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "records.csv"
+            service = GestureMusicService(
+                DemoGestureRecognizer(), RecordingPlayer(), DemoUI(),
+                CsvTestLogger(path), tester="张三",
+            )
+            service.start()
+            service.process_event(GestureEvent(GestureType.PINCH, 0.9, "tester"))
+            service.stop()
+            self.assertIn("张三", path.read_text(encoding="utf-8-sig"))
+
     def test_frame_is_forwarded_to_ui_snapshot(self):
         ui = SnapshotCapturingUI()
         frame = object()

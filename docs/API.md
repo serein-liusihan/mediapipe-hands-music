@@ -24,6 +24,8 @@ GestureRecognizer.stop()
 
 集成逻辑统一放在 `GestureMusicService`，三个功能模块不需要互相导入。
 
+正式入口为 `python -m mediapipe_hands_music.main`：默认 `auto` 模式会检查真实模块、依赖、模型和音乐目录，缺失时明确提示并降级为 demo；`--real` 强制真实模式，`--demo` 强制演示模式。`NONE` 事件会调用 `player.get_status()` 刷新界面，确保歌曲自然结束后状态同步。入口在主线程运行 UI 循环，并在退出或启动失败时逐一释放三个模块。
+
 ## 2. GestureEvent：成员一输出
 
 | 字段 | 类型 | 说明 |
