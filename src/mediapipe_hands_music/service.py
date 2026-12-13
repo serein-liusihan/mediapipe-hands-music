@@ -27,6 +27,7 @@ class GestureMusicService:
         ui: UIInterface,
         logger: CsvTestLogger | None = None,
         confidence_threshold: float = 0.6,
+        tester: str = "",
     ) -> None:
         if not 0.0 <= confidence_threshold <= 1.0:
             raise ValueError("confidence_threshold must be between 0.0 and 1.0")
@@ -35,6 +36,7 @@ class GestureMusicService:
         self.ui = ui
         self.logger = logger
         self.confidence_threshold = confidence_threshold
+        self.tester = tester
         self._last_event_key: tuple[str, str, float] | None = None
         self._last_status = PlayerStatus()
 
@@ -56,12 +58,18 @@ class GestureMusicService:
         started = time.perf_counter()
 
         if event.gesture is GestureType.NONE:
+            # The song may have ended since the previous gesture. Refresh state
+            # so a track ending while the hand is absent is reflected in the UI.
+            try:
+                self._last_status = self.player.get_status()
+            except Exception:
+                pass  # Keep the last known state; the next command can recover.
             self._render(event, self._last_status, "未检测到有效手势")
             return None
 
         if event.confidence < self.confidence_threshold:
             record = TestRecord(
-                tester="",
+                tester=self.tester,
                 expected_gesture=expected_gesture,
                 recognized_gesture=event.gesture.value,
                 confidence=event.confidence,
@@ -89,6 +97,7 @@ class GestureMusicService:
 
         is_correct = not expected_gesture or event.gesture.value == expected_gesture
         record = TestRecord(
+            tester=self.tester,
             expected_gesture=expected_gesture,
             recognized_gesture=event.gesture.value,
             confidence=event.confidence,
