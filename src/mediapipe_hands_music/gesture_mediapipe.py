@@ -74,12 +74,26 @@ class GestureConfig:
     release_seconds: float = 0.20
     cooldown_seconds: float = 0.90
     swipe_window: float = 0.75
-    swipe_distance: float = 0.12
+    # 0.06 comes from the retest: a real left stroke peaked at 0.071 net while
+    # a resting palm stays under 0.024 at p90, so 0.08 threw away good strokes.
+    swipe_distance: float = 0.06
+    # Kept at 0.25: lowering it to 0.20 also accepted a hand creeping sideways
+    # at a constant 0.2/s, which is the slow-drag misfire the retest guards
+    # against. Distance is the safer knob to relax.
     swipe_speed: float = 0.25
     pinch_ratio: float = 0.32
     max_frame_gap: float = 0.25
     static_release_seconds: float = 0.70
     failed_swipe_block_seconds: float = 0.40
+    # Net displacement over the hold window. A slow stroke can look static
+    # when judged by the peak-to-peak span alone, so drift is blocked first.
+    static_motion_distance: float = 0.015
+    # Span that counts as a failed horizontal stroke worth suppressing static
+    # poses for; kept above swipe_distance so a resting palm never trips it.
+    failed_swipe_span: float = 0.12
+    # Pulling the hand back after a stroke is a short opposite excursion. Within
+    # this window the opposite direction must travel twice as far to count.
+    reversal_block_seconds: float = 1.50
 
     def __post_init__(self) -> None:
         for name in self.__dataclass_fields__:
@@ -122,10 +136,13 @@ class LandmarkGestureDetector:
         self._swipe_release_since: float | None = None
         self._static_block_until = -math.inf
         self._last_emit = -math.inf
+        self._last_swipe_dir: GestureType | None = None
+        self._last_swipe_at = -math.inf
         self._last_frame: float | None = None
         self._last_hand: str | None = None
         self._pending_hand: str | None = None
         self._pending_hand_since = 0.0
+        self._label_changes: deque[float] = deque()
         self._last_center: Point | None = None
         self._last_scale: float | None = None
         self._last_timestamp: datetime | None = None
@@ -221,12 +238,26 @@ class LandmarkGestureDetector:
             return True
         if hand != self._pending_hand:
             self._pending_hand, self._pending_hand_since = hand, now
+            self._label_changes.append(now)
+            while self._label_changes and now - self._label_changes[0] > 0.30:
+                self._label_changes.popleft()
         if now - self._pending_hand_since < 0.15:
             return False
         self._clear_motion()
         self._last_hand, self._pending_hand = hand, None
         self.diagnostics["reset"] = "stable_hand_change"
         return True
+
+    def _label_flicker(self, now: float) -> bool:
+        """True when handedness keeps flipping; a one-off swap is not flicker.
+
+        MediaPipe relabels the same hand several times during a fast stroke,
+        which used to veto valid swipes. A genuine hand swap changes once and
+        then holds, so it must still be blocked.
+        """
+        while self._label_changes and now - self._label_changes[0] > 0.30:
+            self._label_changes.popleft()
+        return len(self._label_changes) >= 3
 
     def _release_swipe(self, wave_hand: bool, now: float) -> None:
         """Require observed release; cooldown alone cannot end a single swipe."""
@@ -264,6 +295,8 @@ class LandmarkGestureDetector:
                 reason = "not_horizontal"
             elif abs(dx) < path * 0.80:
                 reason = "reversed_direction"
+            elif self._is_reversal_return(dx, last[0]):
+                reason = "reversal_return"
             else:
                 reason = "swipe"
             self.diagnostics.update(
@@ -276,6 +309,24 @@ class LandmarkGestureDetector:
             if reason == "swipe":
                 return GestureType.SWIPE_RIGHT if dx > 0 else GestureType.SWIPE_LEFT
         return GestureType.NONE
+
+    def _is_reversal_return(self, dx: float, now: float) -> bool:
+        """Reject the short opposite pull-back that follows a delivered stroke.
+
+        After a swipe the tester removes the hand, which drags the palm back the
+        other way. That excursion is real motion but not a new command, so the
+        opposite direction must clear twice the distance while it is recent.
+        """
+        if self._last_swipe_dir is None:
+            return False
+        if now - self._last_swipe_at >= self.config.reversal_block_seconds:
+            return False
+        direction = (
+            GestureType.SWIPE_RIGHT if dx > 0 else GestureType.SWIPE_LEFT
+        )
+        if direction is self._last_swipe_dir:
+            return False
+        return abs(dx) < self.config.swipe_distance * 2
 
     def detect(
         self,
@@ -308,6 +359,7 @@ class LandmarkGestureDetector:
         ):
             self._clear_motion()
             self._pending_hand = None
+            self._label_changes.clear()
             # Missing camera time is not observed release of a held pose.
             self._release_since = None
             self._swipe_release_since = None
@@ -330,6 +382,7 @@ class LandmarkGestureDetector:
             self.diagnostics["reset"] = "no_valid_hand"
             self._clear_motion()
             self._last_hand = self._pending_hand = None
+            self._label_changes.clear()
             self._release(GestureType.NONE, now)
             self._release_swipe(False, now)
             return self._event(GestureType.NONE, 0.0, None)
@@ -397,18 +450,22 @@ class LandmarkGestureDetector:
             self.diagnostics["horizontal_span"] = round(horizontal_span, 4)
             if (
                 swipe is GestureType.NONE
-                and horizontal_span >= self.config.swipe_distance
+                and horizontal_span >= self.config.failed_swipe_span
             ):
                 self._static_block_until = now + self.config.failed_swipe_block_seconds
             if (
                 swipe is not GestureType.NONE
-                and hand_stable
+                and (hand_stable or self._label_flicker(now))
                 and now - self._last_emit >= self.config.cooldown_seconds
             ):
+                # A stroke is proven by its trajectory: label flicker during a
+                # real swipe must not veto it, but a settled hand swap still
+                # clears motion above, so it cannot bridge a stroke.
                 self._last_emit = now
                 self._latched = GestureType.OPEN_PALM
                 self._swipe_latched = True
                 self._swipe_release_since = None
+                self._last_swipe_dir, self._last_swipe_at = swipe, now
                 self._history.clear()
                 self._candidate = GestureType.NONE
                 self.diagnostics["static_block_reason"] = "swipe_emitted"
@@ -423,12 +480,37 @@ class LandmarkGestureDetector:
                 ]
                 motion = max(p[1] for p in recent) - min(p[1] for p in recent)
                 vertical = max(p[2] for p in recent) - min(p[2] for p in recent)
+                # A steady slow stroke has a tiny peak-to-peak span but a
+                # visible net displacement, so quietness must also check drift.
+                # Net displacement alone would also flag back-and-forth jitter,
+                # so require the motion to be monotonic: net close to the path.
+                net_x = abs(recent[-1][1] - recent[0][1]) if len(recent) > 1 else 0.0
+                net_y = abs(recent[-1][2] - recent[0][2]) if len(recent) > 1 else 0.0
+                path_x = sum(
+                    abs(recent[i + 1][1] - recent[i][1])
+                    for i in range(len(recent) - 1)
+                )
+                path_y = sum(
+                    abs(recent[i + 1][2] - recent[i][2])
+                    for i in range(len(recent) - 1)
+                )
+                drifting = (
+                    net_x > self.config.static_motion_distance and net_x > path_x * 0.60
+                ) or (
+                    net_y > self.config.static_motion_distance and net_y > path_y * 0.60
+                )
                 self.diagnostics.update(
                     static_dx=round(motion, 4),
                     static_dy=round(vertical, 4),
+                    static_net_dx=round(net_x, 4),
+                    static_net_dy=round(net_y, 4),
+                    static_drifting=drifting,
                     static_hold_seconds=round(now - self._candidate_since, 4),
-                    static_blocked=max(motion, vertical) > 0.04,
+                    static_blocked=max(motion, vertical) > 0.04 or drifting,
                 )
+                if drifting:
+                    self.diagnostics["static_block_reason"] = "drifting"
+                    return self._event(GestureType.NONE, 0.0, handedness)
                 if max(motion, vertical) > 0.04:
                     self.diagnostics["static_block_reason"] = "moving"
                     return self._event(GestureType.NONE, 0.0, handedness)
