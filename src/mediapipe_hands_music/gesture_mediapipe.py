@@ -142,6 +142,7 @@ class LandmarkGestureDetector:
         self._last_hand: str | None = None
         self._pending_hand: str | None = None
         self._pending_hand_since = 0.0
+        self._observed_hand: str | None = None
         self._label_changes: deque[float] = deque()
         self._last_center: Point | None = None
         self._last_scale: float | None = None
@@ -227,10 +228,18 @@ class LandmarkGestureDetector:
     def _track_hand(self, hand: str | None, now: float) -> bool:
         """Debounce handedness labels; they are classifications, not track IDs.
 
-        Collect motion during an uncertain label, but do not emit until it
-        returns to the established label or stays changed for 0.15 seconds.
-        A sustained change resets motion before accepting the new hand.
+        Count both directions of label changes on the current continuous track.
+        Three changes in 0.30 seconds may allow a swipe through the label gate;
+        static gestures still require a stable label. A sustained change resets
+        motion before accepting the new hand.
         """
+        if hand is None:
+            self._label_changes.clear()
+        elif self._observed_hand is not None and hand != self._observed_hand:
+            self._label_changes.append(now)
+        self._observed_hand = hand
+        while self._label_changes and now - self._label_changes[0] > 0.30:
+            self._label_changes.popleft()
         if self._last_hand is None:
             self._last_hand = hand
         if hand is None or hand == self._last_hand:
@@ -238,13 +247,11 @@ class LandmarkGestureDetector:
             return True
         if hand != self._pending_hand:
             self._pending_hand, self._pending_hand_since = hand, now
-            self._label_changes.append(now)
-            while self._label_changes and now - self._label_changes[0] > 0.30:
-                self._label_changes.popleft()
         if now - self._pending_hand_since < 0.15:
             return False
         self._clear_motion()
         self._last_hand, self._pending_hand = hand, None
+        self._label_changes.clear()
         self.diagnostics["reset"] = "stable_hand_change"
         return True
 
@@ -359,6 +366,7 @@ class LandmarkGestureDetector:
         ):
             self._clear_motion()
             self._pending_hand = None
+            self._observed_hand = None
             self._label_changes.clear()
             # Missing camera time is not observed release of a held pose.
             self._release_since = None
@@ -382,6 +390,7 @@ class LandmarkGestureDetector:
             self.diagnostics["reset"] = "no_valid_hand"
             self._clear_motion()
             self._last_hand = self._pending_hand = None
+            self._observed_hand = None
             self._label_changes.clear()
             self._release(GestureType.NONE, now)
             self._release_swipe(False, now)
@@ -395,6 +404,8 @@ class LandmarkGestureDetector:
             or not 0.60 <= scale / self._last_scale <= 1.65
         ):
             self._clear_motion()
+            self._pending_hand = self._observed_hand = None
+            self._label_changes.clear()
             self.diagnostics["reset"] = "tracking_jump"
         hand_stable = self._track_hand(handedness, now)
         self._last_center, self._last_scale = center, scale
