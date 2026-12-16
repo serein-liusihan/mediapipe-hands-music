@@ -4,6 +4,7 @@ These tests exercise the real Tkinter window. They are skipped automatically
 when Tk or NumPy is unavailable so the suite stays runnable on minimal setups.
 """
 
+import time
 import unittest
 
 try:
@@ -87,6 +88,14 @@ class FrameConversionTests(unittest.TestCase):
         ppm = self.frame_to_ppm(frame, max_width=64, max_height=64)
         body = ppm.split(b"255\n", 1)[1]
         self.assertEqual(tuple(body[0:3]), (255, 255, 255))
+
+
+class HelpTextTests(unittest.TestCase):
+    def test_help_text_has_no_member_two_reference(self):
+        from mediapipe_hands_music.ui_desktop import help_text
+
+        self.assertNotIn("成员二", help_text())
+        self.assertIn("播放器报错", help_text())
 
 
 @unittest.skipUnless(TK_AVAILABLE, "需要 Tk 才能测试桌面窗口")
@@ -180,7 +189,91 @@ class DesktopUIFrameTests(unittest.TestCase):
         self.assertEqual(self.ui._labels["playing"].cget("text"), "播放中")
         self.assertEqual(self.ui._labels["muted"].cget("text"), "已静音")
         self.assertEqual(self.ui._labels["volume"].cget("text"), "音量 0%")
-        self.assertEqual(self.ui._labels["command"].cget("text"), "最近命令：静音 / 取消静音")
+        self.assertEqual(self.ui._labels["command"].cget("text"), "最近命令：静音 / 取消静音 · 成功")
+
+    def _bar_ratio(self, canvas_key: str, item_key: str) -> float:
+        canvas = self.ui._widgets[canvas_key]
+        coords = canvas.coords(self.ui._canvas_items[item_key])
+        return coords[2] / max(1, canvas.winfo_width())
+
+    def test_confidence_and_volume_bars_use_real_values(self):
+        self.ui.render(
+            UISnapshot(
+                GestureType.OPEN_PALM,
+                0.92,
+                PlayerStatus(track_name="song.mp3", volume=0.7, is_playing=True),
+                "命令执行成功",
+                _bgr_frame(),
+            )
+        )
+        self.assertAlmostEqual(self._bar_ratio("confidence_bar", "confidence_fill"), 0.92, places=2)
+        self.assertAlmostEqual(self._bar_ratio("volume_bar", "volume_fill"), 0.70, places=2)
+
+        self.ui.render(
+            UISnapshot(
+                GestureType.OPEN_PALM,
+                1.5,
+                PlayerStatus(track_name="song.mp3", volume=0.0),
+                "边界值",
+                _bgr_frame(),
+            )
+        )
+        self.assertEqual(self.ui._labels["confidence"].cget("text"), "置信度 100%")
+        self.assertAlmostEqual(self._bar_ratio("confidence_bar", "confidence_fill"), 1.0, places=2)
+        self.assertAlmostEqual(self._bar_ratio("volume_bar", "volume_fill"), 0.0, places=2)
+
+    def test_last_valid_gesture_and_confidence_are_retained_for_two_seconds(self):
+        status = PlayerStatus(track_name="song.mp3")
+        self.ui.render(
+            UISnapshot(GestureType.SWIPE_RIGHT, 0.92, status, "命令执行成功", _bgr_frame())
+        )
+        self.ui.render(
+            UISnapshot(GestureType.NONE, 0.0, status, "未检测到有效手势", _bgr_frame())
+        )
+        self.assertEqual(self.ui._labels["gesture"].cget("text"), "向右挥动")
+        self.assertEqual(self.ui._labels["confidence"].cget("text"), "置信度 92%")
+        self.assertEqual(self.ui._labels["gesture_action"].cget("text"), "对应操作：下一首 · 保持显示")
+        self.assertEqual(self.ui._labels["status"].cget("text"), "系统就绪 · 等待下一次手势")
+        self.assertTrue(self.ui._labels["camera_image"].winfo_ismapped())
+
+        self.ui._held_until = time.monotonic() - 0.01
+        self.ui.render(
+            UISnapshot(GestureType.NONE, 0.0, status, "未检测到有效手势", None)
+        )
+        self.assertEqual(self.ui._labels["gesture"].cget("text"), "未检测到有效手势")
+        self.assertEqual(self.ui._labels["confidence"].cget("text"), "置信度 0%")
+        self.assertEqual(self.ui._labels["gesture_action"].cget("text"), "等待稳定手势")
+
+    def test_expiry_callback_returns_to_waiting_state(self):
+        self.ui.render(
+            UISnapshot(GestureType.OPEN_PALM, 0.95, PlayerStatus(), "命令执行成功", _bgr_frame())
+        )
+        self.ui._held_until = time.monotonic() - 0.01
+        self.ui._expire_held_gesture()
+        self.assertEqual(self.ui._labels["gesture"].cget("text"), "未检测到有效手势")
+        self.assertEqual(self.ui._labels["confidence"].cget("text"), "置信度 0%")
+        self.assertEqual(self.ui._labels["gesture_action"].cget("text"), "等待稳定手势")
+
+    def test_recent_command_includes_execution_outcome(self):
+        self.ui.render(
+            UISnapshot(
+                GestureType.SWIPE_RIGHT,
+                0.9,
+                PlayerStatus(last_command=MusicCommand.NEXT, success=True),
+                "命令执行成功",
+            )
+        )
+        self.assertEqual(self.ui._labels["command"].cget("text"), "最近命令：下一首 · 成功")
+
+        self.ui.render(
+            UISnapshot(
+                GestureType.SWIPE_LEFT,
+                0.9,
+                PlayerStatus(last_command=MusicCommand.PREVIOUS, success=False),
+                "命令执行失败",
+            )
+        )
+        self.assertEqual(self.ui._labels["command"].cget("text"), "最近命令：上一首 · 失败")
 
     def test_multiple_frames_keep_updating(self):
         for step in range(3):
@@ -190,6 +283,55 @@ class DesktopUIFrameTests(unittest.TestCase):
             )
             self.assertIsNotNone(self.ui._photo)
         self.assertTrue(self.ui.is_running())
+
+    def test_member_three_subtitle_is_not_shown(self):
+        texts: list[str] = []
+
+        def collect(widget):
+            try:
+                if widget.winfo_class() == "Label":
+                    texts.append(str(widget.cget("text")))
+            except tk.TclError:
+                pass
+            for child in widget.winfo_children():
+                collect(child)
+
+        collect(self.ui._root)
+        self.assertNotIn("成员三", " ".join(texts))
+
+    def test_vinyl_deck_follows_playback_state(self):
+        canvas = self.ui._widgets["vinyl_canvas"]
+        status_item = self.ui._canvas_items["vinyl_status"]
+
+        self.ui.render(
+            UISnapshot(
+                GestureType.OPEN_PALM,
+                0.95,
+                PlayerStatus(track_name="song.mp3", is_playing=True),
+                "播放中",
+            )
+        )
+        self.assertEqual(canvas.itemcget(status_item, "text"), "PLAYING")
+
+        self.ui.render(
+            UISnapshot(
+                GestureType.OPEN_PALM,
+                0.95,
+                PlayerStatus(track_name="song.mp3", is_playing=False),
+                "已暂停",
+            )
+        )
+        self.assertEqual(canvas.itemcget(status_item, "text"), "STANDBY")
+
+        self.ui.render(
+            UISnapshot(
+                GestureType.PINCH,
+                0.95,
+                PlayerStatus(track_name="song.mp3", is_playing=True, is_muted=True),
+                "已静音",
+            )
+        )
+        self.assertEqual(canvas.itemcget(status_item, "text"), "MUTED")
 
 
 if __name__ == "__main__":
