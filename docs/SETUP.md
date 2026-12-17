@@ -30,11 +30,11 @@ python -m venv .venv311
 
 ## 3. 安装依赖
 
-四种运行档位，按需要选择。
+按需要选择以下档位。
 
 ### 3.1 最小可跑（无界面、无声音，跑单元测试）
 
-只依赖标准库：
+核心模块与多数测试只依赖标准库，但 `tests/test_ui_desktop.py` 的界面与画面帧转换用例需要 `tkinter`（随 Python 安装包提供）和 `numpy`；Python 不带 Tk 时这些用例会报错，其余用例正常通过或跳过。
 
 ```powershell
 python -m unittest discover -s tests
@@ -81,17 +81,13 @@ python -m unittest discover -s tests
 mkdir music
 ```
 
-把音频文件放进去即可，**不要提交到仓库**（`.gitignore` 已忽略 `music/`）。
+**仓库不包含任何音频文件**（`music/` 已被 `.gitignore` 忽略），需要自己准备：
 
-仓库中提供三首用于开发的测试音频（各 20 秒，不同调式，便于听出切歌）：
+1. 在项目根目录创建 `music/` 文件夹；
+2. 至少放入一首 `.mp3`、`.wav` 或 `.ogg` 音频（空目录能通过 `--check`，但 `--real` 启动播放器时会报“音乐文件夹为空”）；
+3. 不要提交到仓库。曲目按文件名升序排列，文件名会显示在界面右侧黑胶播放器卡的 `TRACK` 曲名位置。
 
-| 文件 | 说明 |
-|---|---|
-| `test-01-c-major.wav` | C 大调琶音 |
-| `test-02-a-minor.wav` | A 小调，明显更低 |
-| `test-03-pentatonic.wav` | 五声音阶 |
-
-演示前建议替换为真实歌曲，文件名会显示在界面"播放器状态"卡片的曲名位置。
+如需测试切歌效果，建议选调性、节奏差异明显的三首曲子，例如不同调式或明显不同速度的曲目；静音手势（捏合）会让音乐立即停止而曲目继续保留。
 
 ## 6. 启动方式
 
@@ -107,7 +103,7 @@ $env:PYTHONPATH="src"
 # 自动模式：真实模块齐全则走真实链路，否则降级演示
 .\.venv311\Scripts\python.exe -m mediapipe_hands_music.main
 
-# 完整运行（三模块合并后）
+# 完整运行（需要摄像头、music 目录与模型）
 .\.venv311\Scripts\python.exe -m mediapipe_hands_music.main --real --seconds 60 --tester "张三" --log data/test_records.csv
 ```
 
@@ -158,4 +154,4 @@ $env:PYTHONPATH="src"
 | Python（界面/播放） | 3.11.9，Tk 8.6 |
 | pygame | 2.6.1（SDL 2.28.4） |
 | numpy | 2.4.6 |
-| 测试音频 | 3 × WAV，22050 Hz，单声道，20 秒 |
+| 演示音乐 | 本地 `music/` 自备（不随仓库分发）；录制演示时使用 3 首合成 WAV，44.1 kHz 立体声，32–42 秒 |
