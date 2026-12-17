@@ -11,6 +11,7 @@ import csv
 import math
 import struct
 import tempfile
+import time
 import unittest
 import wave
 from pathlib import Path
@@ -169,7 +170,17 @@ class RealUIEndToEndTests(unittest.TestCase):
             "没有新帧时必须隐藏旧画面，避免显示过期图像",
         )
         self.assertTrue(self.ui._labels["camera_placeholder"].winfo_ismapped())
+        self.assertEqual(self.ui._labels["gesture"].cget("text"), "五指张开")
+        self.assertEqual(self.ui._labels["confidence"].cget("text"), "置信度 95%")
+        self.assertEqual(self.ui._labels["status"].cget("text"), "系统就绪 · 等待下一次手势")
+
+        # Force the two-second hold window to expire, then send a fresh NONE event.
+        self.ui._held_until = time.monotonic() - 0.01
+        self.service.process_event(
+            GestureEvent(GestureType.NONE, 0.0, "e2e-none-expired", None, None)
+        )
         self.assertEqual(self.ui._labels["gesture"].cget("text"), "未检测到有效手势")
+        self.assertEqual(self.ui._labels["confidence"].cget("text"), "置信度 0%")
 
     def test_low_confidence_frame_still_displays_without_command(self):
         """Sub-threshold events are logged but must not trigger the player."""
