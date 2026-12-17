@@ -17,11 +17,13 @@ vision = [
 ]
 audio = [
   "pygame>=2.5",
+  "numpy>=1.24",
 ]
 all = [
   "mediapipe>=0.10.14",
   "opencv-python>=4.8.0",
   "pygame>=2.5",
+  "numpy>=1.24",
 ]
 
 [project.scripts]

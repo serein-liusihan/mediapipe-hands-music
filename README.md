@@ -1,13 +1,13 @@
 # MediaPipe Hands 手势音乐播放器
 
-基于 MediaPipe Hands 的手势识别音乐播放器课程项目。本仓库先建立统一的模块接口、集成流程、测试用例和实验记录格式，后续由三名成员分别实现手势识别、音乐播放和图形界面。
+基于 MediaPipe Hands 的手势识别音乐播放器课程项目。仓库包含统一的模块接口、集成流程、测试用例和实验记录格式，以及手势识别、音乐播放、图形界面三个模块的完整实现。
 
 
 
 ## 环境要求
 
 - Python 3.10 或更高版本
-- 当前基础框架和测试仅使用 Python 标准库
+- 基础模块与多数测试仅使用 Python 标准库；`tests/test_ui_desktop.py` 中的界面与画面帧转换用例还需要 `tkinter` 与 `numpy`（缺少时这些用例会报错或跳过）
 - **图形界面需要带 Tkinter 的 Python**（Tkinter 随安装包提供，无法用 pip 补装）
 - 真实手势识别还需要可选依赖：
 
@@ -54,7 +54,7 @@ mkdir music
 # 放入 .mp3 / .wav / .ogg 文件
 ```
 
-仓库自带三首 20 秒测试音频（C 大调、A 小调、五声音阶），便于听出切歌效果，演示前可替换为真实歌曲。
+**本仓库不包含任何音频文件**（`music/` 已被 `.gitignore` 忽略）。`music/` 目录必须先建好并至少放入一首 `.mp3` / `.wav` / `.ogg`，否则 `--check` 会报告“音乐目录不存在：music”，`--real` 也无法启动。曲目按文件名升序排列，文件名会显示在界面右侧黑胶播放器卡的 `TRACK` 曲名位置；演示前可自行换成真实歌曲。
 
 单独查看界面（无摄像头时用合成画面演示）：
 
@@ -136,6 +136,9 @@ src/mediapipe_hands_music/
   models.py         共享数据契约
   interfaces.py     三个功能模块的协议接口
   service.py        手势 -> 命令 -> 播放器 -> 界面 -> 日志
+  gesture_mediapipe.py  手势识别（MediaPipe Hands，成员一）
+  player_local.py   本地音乐播放（pygame，成员二）
+  ui_desktop.py     桌面界面（Tkinter，成员三）
   logging_utils.py  CSV 实验记录
   demo.py           无第三方依赖的演示适配器
   main.py           统一入口：auto / demo / real
@@ -143,6 +146,7 @@ tests/              单元测试
 docs/
   API.md            接口字段、调用顺序和扩展方式
   TEST_PLAN.md      测试用例与实验记录规范
+  SETUP.md          环境准备与安装说明
 data/
   test_records.csv  实验记录表头
 ```
